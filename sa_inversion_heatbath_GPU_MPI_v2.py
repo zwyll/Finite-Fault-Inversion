@@ -1,0 +1,2499 @@
+"""
+Replica Exchange Parallel Tempering Simulated Annealing for finite-fault inversion.
+- MPI-parallelized with multiple temperature replicas running simultaneously
+- Periodic exchanges between adjacent temperature chains for improved sampling
+- Updates parameters one at a time (per subfault), caching per-subfault contributions
+  and using fast residual updates: SSR_new = SSR_old - 2 r·Δ + ||Δ||^2
+- Parameters per subfault: slip [m], rake [deg], T1 [s], T2 [s], rupture velocity [m/s]
+- Forward model: linear combination of SS and DS Green's functions with rake mixing,
+  convolved with a sinusoidal STF (T1/T2); rupture velocity is converted to time via
+  distance/velocity before shifting the STF.
+
+Inputs (same directory):
+- green_functions_matrix.npy
+- Velocity_Record_Ruisui2013_GF.txt
+- subfault_distances.txt (skiprows=2)
+- fault_model.txt (optional, for saving strike/dip)
+
+Outputs:
+- final_model_sa_rank{N}.txt (one per MPI rank)
+- final_model_sa_best.txt (globally best model, from rank 0)
+
+MPI Usage:
+    mpirun -np 8 python sa_inversion_heatbath_GPU_MPI.py
+    
+    Each rank runs SA at a different temperature, with periodic swaps between adjacent temps.
+
+Notes:
+- Replica exchange improves exploration and convergence vs single-chain SA
+- Number of MPI ranks = number of temperature replicas
+- Acceptance mode selectable: 'metropolis' or 'heatbath' (logistic 1/(1+exp(ΔE/T))).
+"""
+import math
+import os
+import sys
+from dataclasses import dataclass
+
+import numpy as np
+from scipy.signal import butter, filtfilt
+
+try:
+    from mpi4py import MPI
+    HAS_MPI = True
+except ImportError:
+    HAS_MPI = False
+    MPI = None
+
+
+# -----------------
+# Input file paths (centralized)
+# -----------------
+GREEN_FUNCTIONS_FILE = "green_functions_matrix_1hz.npy"          # shape: (n_traces*N_POINTS, 2*N_SUBFAULTS)
+OBSERVED_VELOCITY_FILE = "Velocity_Record_Hualien2018_GF_90sec_inverse.txt" # shape: (n_traces*N_POINTS,)
+SUBFAULT_DISTANCES_FILE = "subfault_distances.txt"           # skiprows=2
+FAULT_GEOMETRY_FILE = "fault_model.txt"                      # optional, strike/dip + geometry
+
+# -----------------
+# Configuration
+# -----------------
+N_SUBFAULTS = 190
+N_STATIONS = 6
+N_COMPONENTS = 3
+DT = 0.012
+N_POINTS = 7500
+N_PAD = N_POINTS * 2
+
+# Grid (for smoothness). Override if not 16x10.
+GRID_NX = 19
+GRID_NY = 10
+assert GRID_NX * GRID_NY == N_SUBFAULTS, "GRID_NX*GRID_NY must equal N_SUBFAULTS"
+
+# Window and filtering
+N_POINTS_USED = N_POINTS
+FS = 1.0 / DT
+NYQUIST = 0.5 * FS
+FILTER_ORDER = 4
+LOWPASS_CUTOFF_HZ = 1.0
+USE_FILTER = True                  # Apply filtering. When True, G and d_obs are pre-filtered at startup
+NORMALIZE_TRACES = True
+
+# Bounds
+SLIP_BOUNDS = (0.0, 2.5)
+RAKE_BOUNDS = (-180.0, 180.0)
+T1_BOUNDS = (0.1, 5.0)
+T2_BOUNDS = (0.1, 5.0)
+V_RUP_MIN = 1.25  # km/s
+V_RUP_MAX = 3.75  # km/s
+
+# -----------------
+# Regularization
+# -----------------
+REGULARIZE = True
+LAMBDA_SLIP = 2.0
+LAMBDA_RUP = 2.0
+# When True: use smoothness-based penalties (neighbor differences) and normalize by number of differences.
+# When False: use simple magnitude L2 penalties (sum of squares) with no normalization.
+NORMALIZE_PENALTIES = True
+SECOND_ORDER_RUPTURE_SMOOTHING = True  # When True, add 2nd-order (curvature) smoothness for rupture velocity
+SMOOTH_BASELINE_EPS = 1e-12  # Avoid divide-by-zero when normalizing to initial model smoothness
+USE_MOMENT_CONSTRAINT = True
+MOMENT_TARGET = 5e18           # in N·m (scalar seismic moment)
+RIGIDITY_PA = 3.0e10           # shear modulus (Pa)
+SUBFAULT_LENGTH_KM = 2      # if provided, used to compute subfault area for moment constraint
+SUBFAULT_WIDTH_KM = 2
+LAMBDA_MOMENT = 1e-1
+
+# -----------------------------
+# Wavelet (MYW) misfit settings
+# -----------------------------
+USE_WAVELET_MISFIT = False             # Enable wavelet-based misfit (Ji et al. 2002 style)
+WAVELET_TYPE = 'myw'                  # 'myw' = Meyer–Yamada (ported); else any PyWavelets name
+WAVELET_LEVEL = 9                     # Decomposition level (FS=100 Hz)
+WAVELET_L1_WEIGHT = 0.5               # L1 weight for low-freq bands
+WAVELET_L2_WEIGHT = 0.5               # L2 weight for low-freq bands
+WAVELET_HIGHFREQ_START = 3            # Start correlation at band 3 (A,D9,D8 use L1/L2)
+USE_GPU_MYW_ACCEL = True              # Accelerate Meyer–Yamada decomposition using CuPy (GPU) if available
+MYW_IMPLEMENTATION_MODE = 'fortran'   # 'fortran' (faithful rwt1/rwt2) or 'legacy' (FFT windows)
+
+# Wavelet misfit balancing and normalization
+WAVELET_BAND_NORMALIZE_LOW = False     # Normalize low-band L1/L2 by observed-band scale
+WAVELET_LOW_GROUP_WEIGHT = 1.0        # Weight for low-frequency group (A, D_high,... up to split)
+WAVELET_HIGH_GROUP_WEIGHT = 0.1       # Weight for high-frequency group (correlation bands)
+
+# Optional period window (disabled by default to keep config minimal)
+USE_WAVELET_BAND_RANGE = True
+WAVELET_PERIOD_MIN_S = 0.03
+WAVELET_PERIOD_MAX_S = 60.0
+
+# Critical scale (seconds) for splitting low vs. high groups when using spectral/time grouping
+# If None, a default split will be chosen at the geometric midpoint of [f_min, f_max]
+CRITICAL_SCALE_SECONDS = 1.25
+
+# ===============================
+# Alternative spectral group misfit (without full wavelet transform)
+# Enables the same low (amplitude) vs high (correlation) splitting using
+# period window + critical scale even when USE_WAVELET_MISFIT = False.
+# ===============================
+USE_SPECTRAL_GROUP_MISFIT = False   # When True and USE_WAVELET_MISFIT=False, use banded frequency misfit
+FREQ_GROUP_NUM_BANDS = 2            # Number of logarithmically spaced bands inside [f_min, f_max]
+FREQ_GROUP_MIN_STD = 1e-8           # Variance threshold for correlation validity
+SPECTRAL_BAND_DIAG = True           # Print per-band contributions occasionally in diagnostics
+SPECTRAL_BAND_DIAG_MAX = 8          # Max bands to print per line
+SPECTRAL_BAND_SUMMARY = True       # Print a one-shot startup summary of spectral bands (rank 0 only)
+
+# Combined time-domain misfit (no wavelets, no spectral grouping):
+# low group = amplitude L1/L2 on full-band traces; high group = correlation on full-band traces
+USE_L1L2_CORR_TIME_MISFIT = True
+USE_ENVELOPE_CORRELATION_TIME = False     # If True, use envelope-correlation for the time-domain high group
+USE_ENVELOPE_CORRELATION_SPECTRAL = False # If True, use envelope-correlation for spectral high bands
+
+# SA schedule
+ACCEPTANCE_MODE = 'heatbath'  # 'metropolis' | 'heatbath'
+T0 = 1.0
+T_MIN = 1e-8
+COOLING = 0.95
+MAX_OUTER = 300
+INNER_PER_TEMP = 4000
+
+# Random seed for reproducibility (set to None for random)
+RNG_SEED = None
+
+# -----------------
+# Replica Exchange (Parallel Tempering) Configuration
+# -----------------
+USE_REPLICA_EXCHANGE = False        # Enable MPI-based parallel tempering
+TEMPERATURE_LADDER_MODE = 'geometric'  # 'geometric' or 'exponential_spacing'
+EXCHANGE_INTERVAL = 1              # Attempt replica swaps every N outer steps (1 = every temp)
+EXCHANGE_EVEN_ODD = True           # Alternate even/odd pairs to allow all replicas to exchange
+COOL_REPLICA_LADDER = False         # If False, keep replica ladder fixed during run (no rank-0 cooling)
+COOL_REPLICA_LADDER_AFTER_FRAC = None  # e.g., 0.8 -> enable ladder cooling after 80% of outer steps
+COOL_REPLICA_LADDER_AFTER_STEP = 50  # absolute outer step to enable ladder cooling (overrides frac)
+
+# Diagnostics / logging options
+SHOW_ACCEPTANCE_BREAKDOWN = True  # Print uphill vs downhill acceptance per temperature
+
+# Checkpointing (saves model every N temperature steps)
+CHECKPOINT_EVERY_SWEEPS = 50
+CHECKPOINT_BASENAME = "final_model_sa_1hz"
+
+# Temperature auto-calibration (no CLI needed)
+CALIBRATE_T0 = True            # If True, estimate T0 to hit target uphill acceptance
+TARGET_UPHILL_ACCEPT = 0.25    # Target uphill acceptance probability for median ΔE
+WARMUP_MOVES = 800             # Number of warm-up proposals to sample for T0 calibration
+
+# Performance options
+PRECOMPUTE_G_FFT = True       # Precompute and cache rFFT of G for each subfault (large memory, big speedup)
+FFT_COMPLEX64 = True          # Store cached FFTs as complex64 to save memory (slight precision loss)
+USE_GPU_FORWARD = True        # Keep G, d_obs, d_syn on GPU and do forward on GPU when possible
+
+# One-shot spectral/wavelet bands summary guards (must be False to enable printing once)
+_spectral_summary_printed = False
+_wavelet_summary_printed = False
+
+# LRU caches for STF frequency-domain (base shape with S=1.0)
+STF_FREQ_CACHE_MAX = 100000 # N_PAD/2*8*STF_FREQ_CACHE_MAX (bytes)
+_stf_freq_cache_cpu = {}
+_stf_freq_cache_order_cpu = []  # maintain order for eviction
+_stf_freq_cache_gpu = {}
+_stf_freq_cache_order_gpu = []
+
+# -------------
+# Helpers
+# -------------
+
+def create_sinusoidal_stf(S, T1, T2, dt, npts):
+    stf = np.zeros(npts, dtype=np.float64)
+    T1 = max(float(T1), dt)
+    T2 = max(float(T2), dt)
+    t_total = T1 + T2
+    n_t1 = int(round(T1 / dt))
+    n_t2 = int(round(T2 / dt))
+    n_total = n_t1 + n_t2
+    if n_total <= 0 or n_total > npts:
+        return stf
+    if n_t1 > 0:
+        t_rise = np.arange(0, n_t1) * dt
+        v_rise = (1.0 - np.cos(np.pi * t_rise / T1)) / t_total
+        stf[:n_t1] = v_rise
+    if n_t2 > 0:
+        t_fall = np.arange(n_t1, n_total) * dt
+        v_fall = (1.0 + np.cos(np.pi * (T1 - t_fall) / T2)) / t_total
+        stf[n_t1:n_total] = v_fall
+    stf *= S
+    return stf
+
+def _get_sinusoidal_stf_freq_base(T1, T2, dt, npts, use_gpu=False, cp=None):
+    """Return rFFT of base STF (S=1) padded to N_PAD; cached with LRU eviction.
+    Uses separate caches for CPU vs GPU. Key is (T1,T2)."""
+    key = (float(T1), float(T2))
+    if use_gpu:
+        cache = _stf_freq_cache_gpu
+        order = _stf_freq_cache_order_gpu
+    else:
+        cache = _stf_freq_cache_cpu
+        order = _stf_freq_cache_order_cpu
+    if key in cache:
+        return cache[key]
+    # Build time-domain base STF with S=1
+    stf_base = create_sinusoidal_stf(1.0, T1, T2, dt, npts)
+    if use_gpu:
+        arr = cp.asarray(stf_base)
+        stf_freq = cp.fft.rfft(arr, n=N_PAD)
+    else:
+        stf_freq = np.fft.rfft(stf_base, n=N_PAD)
+    cache[key] = stf_freq
+    order.append(key)
+    if len(order) > STF_FREQ_CACHE_MAX:
+        old_key = order.pop(0)
+        cache.pop(old_key, None)
+    return stf_freq
+
+def get_sinusoidal_stf_freq(S, T1, T2, dt, npts, use_gpu=False, cp=None):
+    """Return rFFT of STF with slip S using cached base shape. Multiply base spectrum by S."""
+    base = _get_sinusoidal_stf_freq_base(T1, T2, dt, npts, use_gpu=use_gpu, cp=cp)
+    return base * S
+
+
+def subfault_forward_contrib(k, params_k, G_ss_k, G_ds_k):
+    """Return flattened time-domain contribution of subfault k with parameters params_k.
+    params_k = (slip, rake_deg, T1, T2, t_rup)
+    G_ss_k, G_ds_k: arrays shaped (n_traces, N_POINTS) for this subfault.
+    """
+    S, rake_deg, T1, T2, t_rup = params_k
+    n_traces = N_STATIONS * N_COMPONENTS
+    # STF and FFTs
+    stf = create_sinusoidal_stf(S, T1, T2, DT, N_POINTS)
+    stf_freq = np.fft.rfft(stf, n=N_PAD)
+    # Convolve each trace via freq-domain multiply
+    Gss_f = np.fft.rfft(G_ss_k, n=N_PAD, axis=1)
+    Gds_f = np.fft.rfft(G_ds_k, n=N_PAD, axis=1)
+    conv_ss = Gss_f * stf_freq
+    conv_ds = Gds_f * stf_freq
+    v_ss = np.fft.irfft(conv_ss, n=N_PAD, axis=1)[:, :N_POINTS]
+    v_ds = np.fft.irfft(conv_ds, n=N_PAD, axis=1)[:, :N_POINTS]
+    # Rake mixing
+    rake_rad = np.deg2rad(rake_deg)
+    v_mix = v_ss * np.cos(rake_rad) + v_ds * np.sin(rake_rad)
+    # Rupture time shift
+    n_shift = int(round(t_rup / DT))
+    if n_shift > 0:
+        v_mix = np.roll(v_mix, n_shift, axis=1)
+        v_mix[:, :n_shift] = 0.0
+    return v_mix.reshape(n_traces * N_POINTS)
+
+
+def subfault_forward_contrib_from_fft(params_k, Gss_f_k, Gds_f_k):
+    """Compute flattened contribution using precomputed frequency-domain G (per subfault).
+    Gss_f_k, Gds_f_k: arrays shaped (n_traces, N_pad_rfft) complex.
+    """
+    S, rake_deg, T1, T2, t_rup = params_k
+    n_traces = N_STATIONS * N_COMPONENTS
+    # Cached STF rFFT
+    stf_freq = get_sinusoidal_stf_freq(S, T1, T2, DT, N_POINTS, use_gpu=False)
+    # Convolve via freq-domain multiply
+    conv_ss = Gss_f_k * stf_freq
+    conv_ds = Gds_f_k * stf_freq
+    v_ss = np.fft.irfft(conv_ss, n=N_PAD, axis=1)[:, :N_POINTS]
+    v_ds = np.fft.irfft(conv_ds, n=N_PAD, axis=1)[:, :N_POINTS]
+    # Rake mixing
+    rake_rad = np.deg2rad(rake_deg)
+    v_mix = v_ss * np.cos(rake_rad) + v_ds * np.sin(rake_rad)
+    # Rupture time shift
+    n_shift = int(round(t_rup / DT))
+    if n_shift > 0:
+        v_mix = np.roll(v_mix, n_shift, axis=1)
+        v_mix[:, :n_shift] = 0.0
+    return v_mix.reshape(n_traces * N_POINTS)
+
+
+def subfault_forward_contrib_from_fft_gpu(params_k, Gss_f_k, Gds_f_k, cp):
+    """GPU version using precomputed frequency-domain G (cupy arrays)."""
+    S, rake_deg, T1, T2, t_rup = params_k
+    n_traces = N_STATIONS * N_COMPONENTS
+    # Cached STF rFFT (GPU)
+    stf_freq = get_sinusoidal_stf_freq(S, T1, T2, DT, N_POINTS, use_gpu=True, cp=cp)
+    conv_ss = Gss_f_k * stf_freq
+    conv_ds = Gds_f_k * stf_freq
+    v_ss = cp.fft.irfft(conv_ss, n=N_PAD, axis=1)[:, :N_POINTS]
+    v_ds = cp.fft.irfft(conv_ds, n=N_PAD, axis=1)[:, :N_POINTS]
+    rake_rad = cp.deg2rad(cp.asarray(rake_deg))
+    v_mix = v_ss * cp.cos(rake_rad) + v_ds * cp.sin(rake_rad)
+    n_shift = int(round(float(t_rup) / DT))
+    if n_shift > 0:
+        v_mix = cp.roll(v_mix, n_shift, axis=1)
+        v_mix[:, :n_shift] = 0.0
+    return v_mix.reshape(n_traces * N_POINTS)
+
+
+def build_bounds(subfault_distances):
+    """Return all_bounds list matching parameter vector layout: [4*N_SUBFAULTS + N_SUBFAULTS]."""
+    all_bounds = []
+    for _ in range(N_SUBFAULTS):
+        all_bounds.extend([SLIP_BOUNDS, RAKE_BOUNDS, T1_BOUNDS, T2_BOUNDS])
+    vmin = V_RUP_MIN * 1000.0
+    vmax = V_RUP_MAX * 1000.0
+    for _ in range(N_SUBFAULTS):
+        # Store rupture velocity bounds directly (m/s)
+        all_bounds.append((vmin, vmax))
+    return all_bounds
+
+
+def clamp(val, lo, hi):
+    return min(max(val, lo), hi)
+
+
+def propose_param(rng, val, bounds, step, wrap=False):
+    lo, hi = bounds
+    if wrap:
+        # For rake (degrees), wrap around [-180,180]
+        delta = rng.normal(0.0, step)
+        cand = val + delta
+        # wrap to [-180,180]
+        while cand > 180.0:
+            cand -= 360.0
+        while cand < -180.0:
+            cand += 360.0
+        return clamp(cand, lo, hi)
+    else:
+        span = hi - lo
+        delta = rng.normal(0.0, step * span)
+        cand = val + delta
+        return clamp(cand, lo, hi)
+
+
+@dataclass
+class SAResult:
+    x_best: np.ndarray
+    f_best: float
+    history: list
+
+
+def compute_initial_model(rng, bounds):
+    lo = np.array([b[0] for b in bounds], dtype=np.float64)
+    hi = np.array([b[1] for b in bounds], dtype=np.float64)
+    x0 = rng.uniform(lo, hi)
+    # Make a reasonable rake initialization around 0 deg
+    for sf in range(N_SUBFAULTS):
+        x0[4*sf + 1] = rng.normal(0.0, 20.0)
+        x0[4*sf + 1] = clamp(x0[4*sf + 1], RAKE_BOUNDS[0], RAKE_BOUNDS[1])
+    return x0
+
+
+def _init_smoothness_baseline(x0):
+    """Compute baseline smoothness (mean of squared differences) from initial model.
+    Stored globally for slip and rupture so regularization is dimensionless and comparable
+    to the starting model, per Ji Chen et al. (2002) practice.
+    """
+    global _slip_smooth0, _rup_smooth0
+    slips0 = x0[0:4 * N_SUBFAULTS:4]
+    rups0 = x0[4 * N_SUBFAULTS:4 * N_SUBFAULTS + N_SUBFAULTS]
+    s_sum0, s_num0 = _smoothness_penalty(slips0, _reg_grid_shape, penalize_type='slip')
+    r_sum0, r_num0 = _smoothness_penalty(rups0, _reg_grid_shape, penalize_type='rup')
+    _slip_smooth0 = (s_sum0 / float(max(1, s_num0))) if s_num0 > 0 else 1.0
+    _rup_smooth0 = (r_sum0 / float(max(1, r_num0))) if r_num0 > 0 else 1.0
+
+
+def compute_per_subfault_contribs(x, G_matrix, Gss_f_list=None, Gds_f_list=None, subfault_distances=None):
+    n_traces = N_STATIONS * N_COMPONENTS
+    contribs = [None] * N_SUBFAULTS
+    # Extract SS/DS blocks for each subfault
+    for k in range(N_SUBFAULTS):
+        v_k = max(x[4*N_SUBFAULTS + k], 1e-6)
+        dist_k = float(subfault_distances[k]) if subfault_distances is not None else 1.0
+        t_k = dist_k / v_k  # convert stored velocity to rupture time for forward model
+        params_k = (
+            x[4*k + 0],  # slip
+            x[4*k + 1],  # rake
+            x[4*k + 2],  # T1
+            x[4*k + 3],  # T2
+            t_k,  # rupture time derived from velocity
+        )
+        if Gss_f_list is not None and Gds_f_list is not None and Gss_f_list[k] is not None:
+            contribs[k] = subfault_forward_contrib_from_fft(params_k, Gss_f_list[k], Gds_f_list[k])
+        else:
+            G_ss_k = G_matrix[:, 2*k].reshape((n_traces, N_POINTS))
+            G_ds_k = G_matrix[:, 2*k + 1].reshape((n_traces, N_POINTS))
+            contribs[k] = subfault_forward_contrib(k, params_k, G_ss_k, G_ds_k)
+    return contribs
+
+
+def precompute_g_ffts(G_matrix):
+    """Precompute rFFT of G for each subfault; returns lists Gss_f_list, Gds_f_list.
+    Note: consumes significant memory. Uses complex64 if FFT_COMPLEX64=True.
+    """
+    n_traces = N_STATIONS * N_COMPONENTS
+    dtype = np.complex64 if FFT_COMPLEX64 else np.complex128
+    Gss_f_list = [None] * N_SUBFAULTS
+    Gds_f_list = [None] * N_SUBFAULTS
+    for k in range(N_SUBFAULTS):
+        G_ss_k = G_matrix[:, 2*k].reshape((n_traces, N_POINTS))
+        G_ds_k = G_matrix[:, 2*k + 1].reshape((n_traces, N_POINTS))
+        Gss_f = np.fft.rfft(G_ss_k, n=N_PAD, axis=1).astype(dtype, copy=False)
+        Gds_f = np.fft.rfft(G_ds_k, n=N_PAD, axis=1).astype(dtype, copy=False)
+        Gss_f_list[k] = Gss_f
+        Gds_f_list[k] = Gds_f
+    return Gss_f_list, Gds_f_list
+
+
+def precompute_g_ffts_gpu(G_matrix_gpu, cp):
+    """Precompute rFFT of G on GPU for each subfault; returns cupy arrays per subfault."""
+    n_traces = N_STATIONS * N_COMPONENTS
+    dtype = cp.complex64 if FFT_COMPLEX64 else cp.complex128
+    Gss_f_list = [None] * N_SUBFAULTS
+    Gds_f_list = [None] * N_SUBFAULTS
+    for k in range(N_SUBFAULTS):
+        G_ss_k = G_matrix_gpu[:, 2*k].reshape((n_traces, N_POINTS))
+        G_ds_k = G_matrix_gpu[:, 2*k + 1].reshape((n_traces, N_POINTS))
+        Gss_f = cp.fft.rfft(G_ss_k, n=N_PAD, axis=1).astype(dtype, copy=False)
+        Gds_f = cp.fft.rfft(G_ds_k, n=N_PAD, axis=1).astype(dtype, copy=False)
+        Gss_f_list[k] = Gss_f
+        Gds_f_list[k] = Gds_f
+    return Gss_f_list, Gds_f_list
+
+
+def apply_filter_if_needed(arr_flat):
+    if not USE_FILTER:
+        return arr_flat.copy()
+    fs = 1.0 / DT
+    nyq = 0.5 * fs
+    Wn = LOWPASS_CUTOFF_HZ / nyq
+    b, a = butter(FILTER_ORDER, Wn, btype='lowpass')
+    n_traces = N_STATIONS * N_COMPONENTS
+    out = np.zeros_like(arr_flat)
+    for i in range(n_traces):
+        s = i * N_POINTS
+        e = (i + 1) * N_POINTS
+        out[s:e] = filtfilt(b, a, arr_flat[s:e])
+    return out
+
+
+def prefilter_green_functions(G_matrix):
+    """Apply lowpass filter to all Green's function traces.
+    G_matrix shape: (n_traces*N_POINTS, 2*N_SUBFAULTS)
+    Returns filtered copy of G_matrix.
+    """
+    print(f"Pre-filtering Green's functions at {LOWPASS_CUTOFF_HZ} Hz...")
+    fs = 1.0 / DT
+    nyq = 0.5 * fs
+    Wn = LOWPASS_CUTOFF_HZ / nyq
+    b, a = butter(FILTER_ORDER, Wn, btype='lowpass')
+    n_traces = N_STATIONS * N_COMPONENTS
+    G_filt = np.zeros_like(G_matrix)
+    for col_idx in range(G_matrix.shape[1]):
+        for i in range(n_traces):
+            s = i * N_POINTS
+            e = (i + 1) * N_POINTS
+            G_filt[s:e, col_idx] = filtfilt(b, a, G_matrix[s:e, col_idx])
+    print("Green's functions filtered.")
+    return G_filt
+
+# CPU-side cache for Fortran-mode precomputed rwt tables
+_fortran_cache = {}
+
+def _compute_band_inclusion_mask(fs_hz, level, period_min_s, period_max_s):
+    """Return a list[bool] of length level+1 for bands 0..level to include.
+    If either period bound is None or USE_WAVELET_BAND_RANGE is False, include all.
+    Approximate MYW bands as in the regularized script.
+    """
+    if not USE_WAVELET_BAND_RANGE:
+        return [True] * (level + 1)
+    if period_min_s is None and period_max_s is None:
+        return [True] * (level + 1)
+    f_min = 0.0 if period_max_s in (None, 0) else max(0.0, 1.0 / float(period_max_s))
+    f_max = float('inf') if period_min_s in (None, 0) else max(0.0, 1.0 / float(period_min_s))
+    mask = [False] * (level + 1)
+    sL = 1 << (max(level, 1) - 1)
+    a_hi = fs_hz / (3.0 * sL)
+    if f_min <= a_hi and f_max >= 0.0:
+        mask[0] = True
+    for band_idx in range(1, level + 1):
+        j = level - (band_idx - 1)
+        s = 1 << (j - 1)
+        flo = fs_hz / (3.0 * s)
+        fhi = 4.0 * fs_hz / (3.0 * s)
+        if (flo <= f_max) and (fhi >= f_min):
+            mask[band_idx] = True
+    return mask
+
+def _myw_response(omega, ic=2):
+    """Complex Meyer–Yamada wavelet frequency response at angular freq omega (CPU)."""
+    import numpy as _np
+    pi = _np.pi
+    p43 = 4.0 * pi / 3.0
+    p23 = 2.0 * pi / 3.0
+    w = _np.asarray(omega, dtype=_np.float64)
+    hw = 0.5 * w
+    a = _np.exp(-1j * hw)
+    ww = _np.abs(w)
+    out = _np.zeros_like(w, dtype=_np.complex128)
+    mask = (ww >= p23) & (ww <= 2.0 * p43)
+    if not _np.any(mask):
+        return out
+    wm = w[mask]
+    hwm = 0.5 * wm
+    p_vals = _np.empty((2, wm.shape[0]), dtype=_np.float64)
+    for i in range(1, 3):
+        wp = hwm * i
+        fw = _np.ones_like(wp)
+        for j in (1, 2):
+            wf = -wp if j == 1 else wp
+            wd1 = p43 - wf
+            wd2 = wf - p23
+            g1 = _np.where(wd1 <= 0.0, 0.0, _np.exp(-1.0 / (wd1 * wd1)))
+            g2 = _np.where(wd2 <= 0.0, 0.0, _np.exp(-1.0 / (wd2 * wd2)))
+            wg = g1 / (g1 + g2 + 1e-300)
+            fw = fw * wg
+        p_vals[i - 1, :] = fw
+    cct = p_vals[0, :] - p_vals[1, :]
+    pp = _np.exp(-1j * hwm) * _np.sqrt(_np.clip(cct, 0.0, None))
+    val = pp if ic == 1 else _np.conj(pp)
+    out[mask] = val
+    return out
+
+def _next_pow2(n):
+    import numpy as _np
+    return 1 if n <= 1 else 1 << (int(_np.ceil(_np.log2(n))))
+
+def _effective_myw_level(nfft, level):
+    import math as _math
+    if nfft <= 0:
+        return 1
+    max_level = max(1, int(_math.floor(_math.log2(nfft)) - 2))
+    return int(min(level, max_level))
+
+def _myw_fortran_wave_np(omega, ic=2):
+    return _myw_response(omega, ic=ic)
+
+def _myw_fortran_precompute_np(nfft, level):
+    import numpy as _np
+    eff_level = _effective_myw_level(nfft, level)
+    key = (nfft, eff_level)
+    if key in _fortran_cache:
+        return _fortran_cache[key]
+    tables = []
+    for j in range(1, eff_level + 3):
+        kmax = 1 << (j - 1)
+        is_idx = _np.arange(1, kmax + 1, dtype=_np.float64)
+        omega1 = 2.0 * _np.pi * (is_idx - 1.0) / kmax
+        omega2 = omega1 + 2.0 * _np.pi
+        rwt1 = _myw_fortran_wave_np(omega1, ic=2).astype(_np.complex128)
+        rwt2 = _myw_fortran_wave_np(omega2, ic=2).astype(_np.complex128)
+        tables.append((rwt1, rwt2))
+    _fortran_cache[key] = tables
+    return tables
+
+def _myw_fortran_decompose_np(x, level):
+    import numpy as _np
+    x = _np.asarray(x, dtype=_np.float64)
+    n0 = x.shape[-1]
+    n = _next_pow2(n0)
+    if n != n0:
+        pad = _np.zeros(n, dtype=_np.float64)
+        pad[:n0] = x
+        xw = pad
+    else:
+        xw = x
+    X = _np.fft.fft(xw) / float(n)
+    eff_level = _effective_myw_level(n, level)
+    tables = _myw_fortran_precompute_np(n, eff_level)
+    c1 = _myw_fortran_wave_np(2.0 * _np.pi, ic=2)
+    c2 = _myw_fortran_wave_np(1.0 * _np.pi, ic=2)
+    b0 = _np.zeros(3, dtype=_np.float64)
+    b0[0] = 2.0 * _np.real(X[1] * c1)
+    b0[1] = 2.0 * _np.real(X[1] * c2 + X[2] * c1)
+    b0[2] = 2.0 * _np.real(-X[1] * c2 + X[2] * c1)
+    bands = [b0]
+    for j in range(3, 3 + eff_level):
+        kmax = 1 << (j - 1)
+        if 2 * kmax > X.shape[0]:
+            break
+        rwt1, rwt2 = tables[j - 1]
+        low = X[:kmax]
+        high = X[kmax:2 * kmax]
+        cc = low * rwt1 + high * rwt2
+        cr = _np.real(_np.fft.ifft(cc)) * (2.0 * kmax)
+        bands.append(cr.astype(_np.float64))
+    return bands
+
+def _myw_decompose_undecimated(x, level):
+    import numpy as _np
+    def _myw_windows(n, level):
+        k = _np.arange(n, dtype=_np.float64)
+        omega = 2.0 * _np.pi * k / n
+        H_list = []
+        for j in range(1, level + 1):
+            s = float(1 << (j - 1))
+            w1 = s * omega
+            Hj = _myw_response(w1, ic=2) + _myw_response(w1 - 2.0 * _np.pi, ic=2)
+            H_list.append(Hj.astype(_np.complex128))
+        return H_list
+    x = _np.asarray(x, dtype=_np.float64)
+    n0 = x.shape[-1]
+    n = _next_pow2(n0)
+    if n != n0:
+        pad = _np.zeros(n, dtype=_np.float64)
+        pad[:n0] = x
+        xw = pad
+    else:
+        xw = x
+    X = _np.fft.fft(xw)
+    H_list = _myw_windows(n, level)
+    bands = []
+    power_sum = _np.zeros(n, dtype=_np.float64)
+    for Hj in H_list:
+        Yj = _np.fft.ifft(X * Hj)
+        bands.append(_np.real(Yj[:n0]))
+        power_sum += _np.abs(Hj) ** 2
+    Aresp = _np.sqrt(_np.clip(1.0 - power_sum, 0.0, 1.0))
+    Ya = _np.fft.ifft(X * Aresp)
+    A = _np.real(Ya[:n0])
+    return [A] + list(reversed(bands))
+
+def compute_wavelet_misfit(obs, syn, n_traces, n_points, wavelet='db4', level=4,
+                           l1_weight=0.5, l2_weight=0.5, highfreq_start=2,
+                           return_details=False):
+    """CPU wavelet misfit from regularized script (MYW or pywt)."""
+    from scipy.stats import pearsonr
+    import numpy as _np
+    total_misfit = 0.0
+    low_sum_total = 0.0
+    high_sum_total = 0.0
+    details = {'bands': []}
+    band_include = _compute_band_inclusion_mask(FS, level, WAVELET_PERIOD_MIN_S, WAVELET_PERIOD_MAX_S)
+    for i in range(n_traces):
+        obs_tr = obs[i * n_points:(i + 1) * n_points]
+        syn_tr = syn[i * n_points:(i + 1) * n_points]
+        if isinstance(wavelet, str) and wavelet.lower() in ("myw", "meyer-yamada", "meyer_yamada"):
+            if MYW_IMPLEMENTATION_MODE == 'fortran':
+                obs_coeffs = _myw_fortran_decompose_np(obs_tr, level)
+                syn_coeffs = _myw_fortran_decompose_np(syn_tr, level)
+            else:
+                obs_coeffs = [*_myw_decompose_undecimated(obs_tr, level)]
+                syn_coeffs = [*_myw_decompose_undecimated(syn_tr, level)]
+        else:
+            import pywt
+            obs_coeffs = pywt.wavedec(obs_tr, wavelet, level=level)
+            syn_coeffs = pywt.wavedec(syn_tr, wavelet, level=level)
+        for band, (obs_band, syn_band) in enumerate(zip(obs_coeffs, syn_coeffs)):
+            if band < 0 or band >= len(band_include) or not band_include[band]:
+                continue
+            n_coeff = float(len(obs_band))
+            if band < highfreq_start:
+                diff = obs_band - syn_band
+                if WAVELET_BAND_NORMALIZE_LOW:
+                    denom_l1 = np.sum(np.abs(obs_band)) + 1e-12
+                    denom_l2 = np.sum(obs_band * obs_band) + 1e-12
+                    l1n = np.sum(np.abs(diff)) / denom_l1
+                    l2n = np.sum(diff * diff) / denom_l2
+                    band_misfit = l1_weight * l1n + l2_weight * l2n
+                else:
+                    l1 = np.sum(np.abs(diff))
+                    l2 = np.sum(diff * diff)
+                    band_misfit = (l1_weight * l1 + l2_weight * l2) / n_coeff
+                low_sum_total += band_misfit
+            else:
+                if np.std(obs_band) < 1e-8 or np.std(syn_band) < 1e-8:
+                    band_misfit = 1.0
+                else:
+                    corr, _ = pearsonr(obs_band, syn_band)
+                    band_misfit = 1.0 - corr
+                high_sum_total += band_misfit
+            total_misfit += band_misfit
+            if return_details:
+                details['bands'].append({'trace': i, 'band': band, 'misfit': band_misfit})
+    total_weighted = WAVELET_LOW_GROUP_WEIGHT * low_sum_total + WAVELET_HIGH_GROUP_WEIGHT * high_sum_total
+    if return_details:
+        details['low_sum'] = low_sum_total
+        details['high_sum'] = high_sum_total
+        details['l1l2_sum'] = low_sum_total
+        details['corr_sum'] = high_sum_total
+        details['W_low'] = WAVELET_LOW_GROUP_WEIGHT
+        details['W_high'] = WAVELET_HIGH_GROUP_WEIGHT
+        return total_weighted, details
+    return total_weighted
+
+# GPU-accelerated MYW (optional)
+_myw_fortran_window_cache_gpu = {}
+
+def _next_pow2_int(n):
+    import math
+    return 1 if n <= 1 else 1 << int(math.ceil(math.log2(n)))
+
+def _myw_response_gpu(omega, ic=2):
+    import cupy as cp
+    pi = cp.pi
+    p43 = 4.0 * pi / 3.0
+    p23 = 2.0 * pi / 3.0
+    w = omega.astype(cp.float64)
+    hw = 0.5 * w
+    ww = cp.abs(w)
+    out = cp.zeros_like(w, dtype=cp.complex128)
+    mask = (ww >= p23) & (ww <= 2.0 * p43)
+    if not bool(cp.any(mask)):
+        return out
+    wm = w[mask]
+    hwm = 0.5 * wm
+    p_vals = cp.empty((2, wm.shape[0]), dtype=cp.float64)
+    for i in (1, 2):
+        wp = hwm * i
+        fw = cp.ones_like(wp)
+        for j in (1, 2):
+            wf = -wp if j == 1 else wp
+            wd1 = p43 - wf
+            wd2 = wf - p23
+            g1 = cp.where(wd1 <= 0.0, 0.0, cp.exp(-1.0 / (wd1 * wd1)))
+            g2 = cp.where(wd2 <= 0.0, 0.0, cp.exp(-1.0 / (wd2 * wd2)))
+            wg = g1 / (g1 + g2 + 1e-300)
+            fw = fw * wg
+        p_vals[i - 1, :] = fw
+    cct = p_vals[0, :] - p_vals[1, :]
+    cct = cp.clip(cct, 0.0, None)
+    pp = cp.exp(-1j * hwm) * cp.sqrt(cct)
+    val = pp if ic == 1 else cp.conj(pp)
+    out[mask] = val
+    return out
+
+def compute_myw_wavelet_misfit_gpu(obs_flat_gpu, syn_flat_gpu, n_traces, n_points, level,
+                                   l1_weight, l2_weight, highfreq_start, return_breakdown=False):
+    import cupy as cp
+    obs_gpu = obs_flat_gpu.reshape((n_traces, n_points))
+    syn_gpu = syn_flat_gpu.reshape((n_traces, n_points))
+    nfft = _next_pow2_int(n_points)
+    if nfft != n_points:
+        pad_obs = cp.zeros((n_traces, nfft), dtype=cp.float64)
+        pad_syn = cp.zeros((n_traces, nfft), dtype=cp.float64)
+        pad_obs[:, :n_points] = obs_gpu
+        pad_syn[:, :n_points] = syn_gpu
+        obs_use = pad_obs
+        syn_use = pad_syn
+    else:
+        obs_use = obs_gpu
+        syn_use = syn_gpu
+    # Fortran-faithful path only (to match your main script default)
+    X_obs = cp.fft.fft(obs_use, axis=1) / float(nfft)
+    X_syn = cp.fft.fft(syn_use, axis=1) / float(nfft)
+    import math as _math
+    max_level = max(1, int(_math.floor(_math.log2(nfft)) - 2))
+    eff_level = int(min(level, max_level))
+    key = (nfft, eff_level)
+    tables = _myw_fortran_window_cache_gpu.get(key)
+    if tables is None:
+        tables = []
+        for j in range(1, eff_level + 3):
+            kmax = 1 << (j - 1)
+            is_idx = cp.arange(1, kmax + 1, dtype=cp.float64)
+            omega1 = 2.0 * cp.pi * (is_idx - 1.0) / kmax
+            omega2 = omega1 + 2.0 * cp.pi
+            rwt1 = _myw_response_gpu(omega1, ic=2).astype(cp.complex128)
+            rwt2 = _myw_response_gpu(omega2, ic=2).astype(cp.complex128)
+            tables.append((rwt1, rwt2))
+        _myw_fortran_window_cache_gpu[key] = tables
+    c1 = _myw_response_gpu(cp.asarray(2.0 * cp.pi), ic=2)[()]
+    c2 = _myw_response_gpu(cp.asarray(1.0 * cp.pi), ic=2)[()]
+    n_tr = obs_use.shape[0]
+    b0_obs = cp.zeros((n_tr, 3), dtype=cp.float64)
+    b0_syn = cp.zeros((n_tr, 3), dtype=cp.float64)
+    b0_obs[:, 0] = 2.0 * cp.real(X_obs[:, 1] * c1)
+    b0_obs[:, 1] = 2.0 * cp.real(X_obs[:, 1] * c2 + X_obs[:, 2] * c1)
+    b0_obs[:, 2] = 2.0 * cp.real(-X_obs[:, 1] * c2 + X_obs[:, 2] * c1)
+    b0_syn[:, 0] = 2.0 * cp.real(X_syn[:, 1] * c1)
+    b0_syn[:, 1] = 2.0 * cp.real(X_syn[:, 1] * c2 + X_syn[:, 2] * c1)
+    b0_syn[:, 2] = 2.0 * cp.real(-X_syn[:, 1] * c2 + X_syn[:, 2] * c1)
+    bands_obs = [b0_obs]
+    bands_syn = [b0_syn]
+    for j in range(3, 3 + eff_level):
+        kmax = 1 << (j - 1)
+        rwt1, rwt2 = tables[j - 1]
+        low_obs = X_obs[:, :kmax]
+        high_obs = X_obs[:, kmax:2 * kmax]
+        low_syn = X_syn[:, :kmax]
+        high_syn = X_syn[:, kmax:2 * kmax]
+        cc_obs = low_obs * rwt1 + high_obs * rwt2
+        cc_syn = low_syn * rwt1 + high_syn * rwt2
+        cr_obs = cp.fft.ifft(cc_obs, axis=1).real * (2.0 * kmax)
+        cr_syn = cp.fft.ifft(cc_syn, axis=1).real * (2.0 * kmax)
+        bands_obs.append(cr_obs)
+        bands_syn.append(cr_syn)
+    total = cp.float64(0.0)
+    low_sum = cp.float64(0.0)
+    high_sum = cp.float64(0.0)
+    band_include = _compute_band_inclusion_mask(FS, eff_level, WAVELET_PERIOD_MIN_S, WAVELET_PERIOD_MAX_S)
+    for band_idx, (b_obs, b_syn) in enumerate(zip(bands_obs, bands_syn)):
+        if band_idx < 0 or band_idx >= len(band_include) or not band_include[band_idx]:
+            continue
+        n_coeff = float(b_obs.shape[1])
+        if band_idx < highfreq_start:
+            diff = b_obs - b_syn
+            if WAVELET_BAND_NORMALIZE_LOW:
+                denom_l1 = cp.sum(cp.abs(b_obs), axis=1) + 1e-12
+                denom_l2 = cp.sum(b_obs * b_obs, axis=1) + 1e-12
+                l1n = cp.sum(cp.abs(diff), axis=1) / denom_l1
+                l2n = cp.sum(diff * diff, axis=1) / denom_l2
+                band_per_trace = l1_weight * l1n + l2_weight * l2n
+                band_misfit = cp.sum(band_per_trace)
+            else:
+                l1 = cp.sum(cp.abs(diff))
+                l2 = cp.sum(diff * diff)
+                band_misfit = (l1_weight * l1 + l2_weight * l2) / n_coeff
+            low_sum += band_misfit
+        else:
+            mean_obs = cp.mean(b_obs, axis=1)
+            mean_syn = cp.mean(b_syn, axis=1)
+            var_obs = cp.var(b_obs, axis=1)
+            var_syn = cp.var(b_syn, axis=1)
+            std_obs = cp.sqrt(var_obs)
+            std_syn = cp.sqrt(var_syn)
+            mask_valid = (std_obs > 1e-8) & (std_syn > 1e-8)
+            cov = cp.mean((b_obs - mean_obs[:, None]) * (b_syn - mean_syn[:, None]), axis=1)
+            corr = cp.zeros_like(cov)
+            corr[mask_valid] = cov[mask_valid] / (std_obs[mask_valid] * std_syn[mask_valid] + 1e-300)
+            band_misfit = cp.sum(1.0 - corr) + cp.sum(~mask_valid) * 1.0
+            high_sum += band_misfit
+        total += band_misfit
+    total_weighted = WAVELET_LOW_GROUP_WEIGHT * low_sum + WAVELET_HIGH_GROUP_WEIGHT * high_sum
+    if return_breakdown:
+        return total_weighted, float(low_sum.get()), float(high_sum.get())
+    return total_weighted
+
+def compute_waveform_misfit(obs_full, syn_full, trace_rms, return_details=False):
+    """Return total waveform misfit according to configuration (wavelet or SSR).
+    obs_full, syn_full: flattened full-length arrays of shape n_traces*N_POINTS.
+    Uses the first N_POINTS_USED samples per trace and optional per-trace RMS normalization.
+    If return_details=True, also returns a dict with low/high group sums and weights
+    when applicable to the selected misfit mode.
+    """
+    n_traces = N_STATIONS * N_COMPONENTS
+    # Build per-trace segments and normalize
+    obs_flat = np.zeros(n_traces * N_POINTS_USED, dtype=np.float64)
+    syn_flat = np.zeros(n_traces * N_POINTS_USED, dtype=np.float64)
+    for i in range(n_traces):
+        s_full = i * N_POINTS
+        s_tr = i * N_POINTS_USED
+        e_tr = (i + 1) * N_POINTS_USED
+        o = obs_full[s_full:s_full + N_POINTS_USED]
+        s = syn_full[s_full:s_full + N_POINTS_USED]
+        if NORMALIZE_TRACES:
+            obs_flat[s_tr:e_tr] = o / trace_rms[i]
+            syn_flat[s_tr:e_tr] = s / trace_rms[i]
+        else:
+            obs_flat[s_tr:e_tr] = o
+            syn_flat[s_tr:e_tr] = s
+
+    if USE_WAVELET_MISFIT and isinstance(WAVELET_TYPE, str) and WAVELET_TYPE.lower() in ("myw", "meyer-yamada", "meyer_yamada"):
+        if USE_GPU_MYW_ACCEL:
+            try:
+                import cupy as cp
+                obs_gpu = cp.asarray(obs_flat)
+                syn_gpu = cp.asarray(syn_flat)
+                total, low_sum, high_sum = compute_myw_wavelet_misfit_gpu(
+                    obs_gpu, syn_gpu, n_traces, N_POINTS_USED,
+                    WAVELET_LEVEL, WAVELET_L1_WEIGHT, WAVELET_L2_WEIGHT,
+                    WAVELET_HIGHFREQ_START, return_breakdown=True
+                )
+                if return_details:
+                    return float(total), {
+                        'low_sum': float(low_sum),
+                        'high_sum': float(high_sum),
+                        'l1l2_sum': float(low_sum),
+                        'corr_sum': float(high_sum),
+                        'W_low': WAVELET_LOW_GROUP_WEIGHT,
+                        'W_high': WAVELET_HIGH_GROUP_WEIGHT,
+                    }
+                return float(total)
+            except Exception:
+                # Fallback to CPU
+                pass
+        total, det = compute_wavelet_misfit(
+            obs_flat, syn_flat, n_traces, N_POINTS_USED,
+            wavelet=WAVELET_TYPE, level=WAVELET_LEVEL,
+            l1_weight=WAVELET_L1_WEIGHT, l2_weight=WAVELET_L2_WEIGHT,
+            highfreq_start=WAVELET_HIGHFREQ_START, return_details=True
+        )
+        if return_details:
+            return float(total), det
+        return float(total)
+    elif (not USE_WAVELET_MISFIT) and USE_SPECTRAL_GROUP_MISFIT:
+        total_or, det_or = compute_spectral_group_misfit(
+            obs_flat, syn_flat, n_traces, N_POINTS_USED,
+            l1_weight=WAVELET_L1_WEIGHT, l2_weight=WAVELET_L2_WEIGHT,
+            band_normalize_low=WAVELET_BAND_NORMALIZE_LOW,
+            low_weight=WAVELET_LOW_GROUP_WEIGHT, high_weight=WAVELET_HIGH_GROUP_WEIGHT,
+            return_details=True
+        )
+        if return_details:
+            total, det = total_or, det_or
+            return float(total), det
+        else:
+            total, _ = total_or, det_or
+            return float(total)
+    elif (not USE_WAVELET_MISFIT) and USE_L1L2_CORR_TIME_MISFIT:
+        total_or, det_or = compute_time_combined_misfit(
+            obs_flat, syn_flat, n_traces, N_POINTS_USED,
+            l1_weight=WAVELET_L1_WEIGHT, l2_weight=WAVELET_L2_WEIGHT,
+            low_weight=WAVELET_LOW_GROUP_WEIGHT, high_weight=WAVELET_HIGH_GROUP_WEIGHT,
+            return_details=True
+        )
+        if return_details:
+            total, det = total_or, det_or
+            return float(total), det
+        else:
+            total, _ = total_or, det_or
+            return float(total)
+    else:
+        # SSR fallback
+        diff = obs_flat - syn_flat
+        total = float(np.dot(diff, diff))
+        if return_details:
+            return total, {'low_sum': 0.0, 'high_sum': 0.0, 'W_low': 0.0, 'W_high': 0.0}
+        return total
+
+
+def _freq_band_edges(fs_hz, n_points, period_min_s, period_max_s, num_bands):
+    """Compute logarithmically spaced band edges within [f_min, f_max].
+    Avoid 0 Hz by starting at at least fs/n_points.
+    Returns np.ndarray of length num_bands+1.
+    """
+    import numpy as _np
+    nyq = 0.5 * fs_hz
+    f_bin = fs_hz / float(n_points)
+    f_min = 0.0 if period_max_s in (None, 0) else max(0.0, 1.0 / float(period_max_s))
+    f_max = float(nyq) if period_min_s in (None, 0) else min(nyq, 1.0 / float(period_min_s))
+    if f_max <= 0.0:
+        f_max = nyq
+    if f_min < f_bin:
+        f_min = f_bin
+    if f_min >= f_max:
+        f_min = max(f_bin, min(f_max * 0.5, f_max - f_bin))
+    edges = _np.geomspace(f_min, f_max, num_bands + 1)
+    return edges
+
+
+def compute_spectral_group_misfit(obs_flat, syn_flat, n_traces, n_points,
+                                  l1_weight=0.5, l2_weight=0.5,
+                                  band_normalize_low=False,
+                                  low_weight=1.0, high_weight=0.01,
+                                  return_details=False):
+    """Banded spectral misfit with low-group amplitude L1/L2 and high-group correlation.
+    Uses rectangular FFT band windows and inverse transforms to time domain per band.
+    """
+    import numpy as _np
+    from numpy.fft import rfft, irfft, rfftfreq
+    from scipy.signal import hilbert
+
+    fs = FS
+    n = n_points
+    freqs = rfftfreq(n, d=1.0 / fs)
+    edges = _freq_band_edges(fs, n, WAVELET_PERIOD_MIN_S, WAVELET_PERIOD_MAX_S, FREQ_GROUP_NUM_BANDS)
+
+    # Determine split frequency
+    if CRITICAL_SCALE_SECONDS and CRITICAL_SCALE_SECONDS > 0:
+        f_crit = 1.0 / float(CRITICAL_SCALE_SECONDS)
+    else:
+        f_crit = float(_np.sqrt(edges[0] * edges[-1]))  # geometric midpoint as fallback
+
+    global _spectral_summary_printed
+    if SPECTRAL_BAND_SUMMARY and not _spectral_summary_printed:
+        parts = []
+        for i in range(len(edges) - 1):
+            f_lo, f_hi = edges[i], edges[i + 1]
+            f_c = _np.sqrt(f_lo * f_hi)
+            grp = 'LOW ' if f_c <= f_crit else 'HIGH'
+            parts.append(f"[{f_lo:.3f}-{f_hi:.3f}]Hz->{grp}")
+        print("Spectral bands:", ", ".join(parts[:SPECTRAL_BAND_DIAG_MAX]))
+        _spectral_summary_printed = True
+
+    low_sum = 0.0
+    high_sum = 0.0
+
+    for ti in range(n_traces):
+        s0 = ti * n_points
+        s1 = (ti + 1) * n_points
+        x = obs_flat[s0:s1]
+        y = syn_flat[s0:s1]
+        X = rfft(x)
+        Y = rfft(y)
+
+        for bi in range(len(edges) - 1):
+            f_lo, f_hi = edges[bi], edges[bi + 1]
+            mask = (freqs >= f_lo) & (freqs < f_hi if bi < len(edges) - 2 else freqs <= f_hi)
+            if not _np.any(mask):
+                continue
+            # Band-limited time series via masked spectra
+            Xb = _np.zeros_like(X)
+            Yb = _np.zeros_like(Y)
+            Xb[mask] = X[mask]
+            Yb[mask] = Y[mask]
+            xb = irfft(Xb, n=n)
+            yb = irfft(Yb, n=n)
+
+            f_c = _np.sqrt(f_lo * f_hi)
+            if f_c <= f_crit:
+                diff = xb - yb
+                if band_normalize_low:
+                    denom_l1 = _np.sum(_np.abs(xb)) + 1e-12
+                    denom_l2 = _np.sum(xb * xb) + 1e-12
+                    l1n = _np.sum(_np.abs(diff)) / denom_l1
+                    l2n = _np.sum(diff * diff) / denom_l2
+                    band_mis = l1_weight * l1n + l2_weight * l2n
+                else:
+                    l1 = _np.sum(_np.abs(diff))
+                    l2 = _np.sum(diff * diff)
+                    band_mis = (l1_weight * l1 + l2_weight * l2) / float(n)
+                low_sum += float(band_mis)
+            else:
+                # Correlation-based misfit (optionally envelope correlation)
+                if USE_ENVELOPE_CORRELATION_SPECTRAL:
+                    ex = _np.abs(hilbert(xb))
+                    ey = _np.abs(hilbert(yb))
+                    sx = _np.std(ex)
+                    sy = _np.std(ey)
+                    if sx < FREQ_GROUP_MIN_STD or sy < FREQ_GROUP_MIN_STD:
+                        band_mis = 1.0
+                    else:
+                        corr = _np.corrcoef(ex, ey)[0, 1]
+                        band_mis = 1.0 - float(corr)
+                else:
+                    sx = _np.std(xb)
+                    sy = _np.std(yb)
+                    if sx < FREQ_GROUP_MIN_STD or sy < FREQ_GROUP_MIN_STD:
+                        band_mis = 1.0
+                    else:
+                        corr = _np.corrcoef(xb, yb)[0, 1]
+                        band_mis = 1.0 - float(corr)
+                high_sum += float(band_mis)
+
+    total = low_weight * low_sum + high_weight * high_sum
+    if return_details:
+        return total, {
+            'low_sum': low_sum,
+            'high_sum': high_sum,
+            'W_low': low_weight,
+            'W_high': high_weight,
+            'l1l2_sum': low_sum,
+            'corr_sum': high_sum,
+        }
+    return total
+
+def _gpu_hilbert(x_gpu, cp):
+    """Return analytic signal of real x using GPU rFFT (simple Hilbert)."""
+    n = x_gpu.shape[-1]
+    X = cp.fft.rfft(x_gpu, n=n)
+    h = cp.zeros_like(X)
+    n_rfft = X.shape[-1]
+    # DC and Nyquist (if even) stay 1, positive freqs multiplied by 2
+    h[0] = 1.0
+    if n % 2 == 0:  # even length includes Nyquist bin
+        h[-1] = 1.0
+        h[1:-1] = 2.0
+    else:
+        h[1:] = 2.0
+    Xh = X * h
+    return cp.fft.irfft(Xh, n=n)
+
+def compute_spectral_group_misfit_gpu(obs_flat_gpu, syn_flat_gpu, n_traces, n_points,
+                                      l1_weight=0.5, l2_weight=0.5,
+                                      band_normalize_low=False,
+                                      low_weight=1.0, high_weight=0.01,
+                                      return_details=False, cp=None):
+    """GPU version of banded spectral misfit (low-group amplitude L1/L2, high-group correlation)."""
+    if cp is None:
+        import cupy as cp  # fallback
+    freqs = cp.fft.rfftfreq(n_points, d=1.0 / FS)
+    # Build edges on CPU then send to GPU (logspace not in cupy older versions)
+    edges_cpu = _freq_band_edges(FS, n_points, WAVELET_PERIOD_MIN_S, WAVELET_PERIOD_MAX_S, FREQ_GROUP_NUM_BANDS)
+    edges = cp.asarray(edges_cpu)
+    if CRITICAL_SCALE_SECONDS and CRITICAL_SCALE_SECONDS > 0:
+        f_crit = 1.0 / float(CRITICAL_SCALE_SECONDS)
+    else:
+        f_crit = float((edges[0] * edges[-1])**0.5)
+    low_sum = cp.float64(0.0)
+    high_sum = cp.float64(0.0)
+    for ti in range(n_traces):
+        s0 = ti * n_points
+        s1 = (ti + 1) * n_points
+        x = obs_flat_gpu[s0:s1]
+        y = syn_flat_gpu[s0:s1]
+        X = cp.fft.rfft(x)
+        Y = cp.fft.rfft(y)
+        for bi in range(edges.shape[0] - 1):
+            f_lo = edges[bi]
+            f_hi = edges[bi + 1]
+            if bi < edges.shape[0] - 2:
+                mask = (freqs >= f_lo) & (freqs < f_hi)
+            else:
+                mask = (freqs >= f_lo) & (freqs <= f_hi)
+            if not bool(mask.any()):
+                continue
+            Xb = cp.zeros_like(X)
+            Yb = cp.zeros_like(Y)
+            Xb[mask] = X[mask]
+            Yb[mask] = Y[mask]
+            xb = cp.fft.irfft(Xb, n=n_points)
+            yb = cp.fft.irfft(Yb, n=n_points)
+            f_c = cp.sqrt(f_lo * f_hi)
+            if f_c <= f_crit:
+                diff = xb - yb
+                if band_normalize_low:
+                    denom_l1 = cp.sum(cp.abs(xb)) + 1e-12
+                    denom_l2 = cp.sum(xb * xb) + 1e-12
+                    l1n = cp.sum(cp.abs(diff)) / denom_l1
+                    l2n = cp.sum(diff * diff) / denom_l2
+                    band_mis = l1_weight * l1n + l2_weight * l2n
+                else:
+                    l1 = cp.sum(cp.abs(diff))
+                    l2 = cp.sum(diff * diff)
+                    band_mis = (l1_weight * l1 + l2_weight * l2) / float(n_points)
+                low_sum += band_mis
+            else:
+                if USE_ENVELOPE_CORRELATION_SPECTRAL:
+                    ex = cp.abs(_gpu_hilbert(xb, cp))
+                    ey = cp.abs(_gpu_hilbert(yb, cp))
+                    sx = cp.std(ex)
+                    sy = cp.std(ey)
+                    if sx < FREQ_GROUP_MIN_STD or sy < FREQ_GROUP_MIN_STD:
+                        band_mis = 1.0
+                    else:
+                        cov = cp.mean((ex - cp.mean(ex)) * (ey - cp.mean(ey)))
+                        corr = cov / (sx * sy + 1e-300)
+                        band_mis = 1.0 - float(corr)
+                else:
+                    sx = cp.std(xb)
+                    sy = cp.std(yb)
+                    if sx < FREQ_GROUP_MIN_STD or sy < FREQ_GROUP_MIN_STD:
+                        band_mis = 1.0
+                    else:
+                        cov = cp.mean((xb - cp.mean(xb)) * (yb - cp.mean(yb)))
+                        corr = cov / (sx * sy + 1e-300)
+                        band_mis = 1.0 - float(corr)
+                high_sum += band_mis
+    total = low_weight * low_sum + high_weight * high_sum
+    if return_details:
+        return float(total), {
+            'low_sum': float(low_sum),
+            'high_sum': float(high_sum),
+            'W_low': low_weight,
+            'W_high': high_weight,
+            'l1l2_sum': float(low_sum),
+            'corr_sum': float(high_sum),
+        }
+    return float(total)
+
+def compute_time_combined_misfit_gpu(obs_flat_gpu, syn_flat_gpu, n_traces, n_points,
+                                     l1_weight=0.5, l2_weight=0.5,
+                                     low_weight=1.0, high_weight=0.01,
+                                     return_details=False, cp=None):
+    """GPU time combined misfit (L1/L2 + correlation per trace), fully vectorized."""
+    if cp is None:
+        import cupy as cp
+
+    # Reshape to (n_traces, n_points) for vectorized operations
+    obs = obs_flat_gpu.reshape(n_traces, n_points)
+    syn = syn_flat_gpu.reshape(n_traces, n_points)
+    diff = obs - syn
+
+    # L1/L2 low-group misfit: vectorized across all traces
+    l1_per_trace = cp.sum(cp.abs(diff), axis=1)
+    l2_per_trace = cp.sum(diff * diff, axis=1)
+    low_per_trace = (l1_weight * l1_per_trace + l2_weight * l2_per_trace) / float(n_points)
+    low_sum = cp.sum(low_per_trace)
+
+    # Correlation high-group misfit: vectorized
+    if USE_ENVELOPE_CORRELATION_TIME:
+        # Hilbert transform per trace
+        obs_env = cp.abs(_gpu_hilbert_batch(obs, cp))
+        syn_env = cp.abs(_gpu_hilbert_batch(syn, cp))
+        x_data = obs_env
+        y_data = syn_env
+    else:
+        x_data = obs
+        y_data = syn
+
+    # Compute correlation per trace in parallel
+    x_mean = cp.mean(x_data, axis=1, keepdims=True)
+    y_mean = cp.mean(y_data, axis=1, keepdims=True)
+    x_std = cp.std(x_data, axis=1)
+    y_std = cp.std(y_data, axis=1)
+
+    # Covariance
+    cov = cp.mean((x_data - x_mean) * (y_data - y_mean), axis=1)
+
+    # Correlation coefficient with safety checks
+    valid_mask = (x_std >= FREQ_GROUP_MIN_STD) & (y_std >= FREQ_GROUP_MIN_STD)
+    corr = cp.zeros(n_traces, dtype=cp.float64)
+    corr[valid_mask] = cov[valid_mask] / (x_std[valid_mask] * y_std[valid_mask] + 1e-300)
+
+    # Misfit per trace: 1-corr if valid, else 1.0
+    high_per_trace = cp.where(valid_mask, 1.0 - corr, 1.0)
+    high_sum = cp.sum(high_per_trace)
+
+    total = low_weight * low_sum + high_weight * high_sum
+    if return_details:
+        return float(total), {
+            'low_sum': float(low_sum),
+            'high_sum': float(high_sum),
+            'W_low': low_weight,
+            'W_high': high_weight,
+            'l1l2_sum': float(low_sum),
+            'corr_sum': float(high_sum),
+        }
+    return float(total)
+
+
+def _gpu_hilbert_batch(x_gpu, cp):
+    """Batched Hilbert transform for (n_traces, n_points) array on GPU."""
+    n = x_gpu.shape[-1]
+    X = cp.fft.rfft(x_gpu, n=n, axis=-1)
+    h = cp.zeros((x_gpu.shape[0], X.shape[-1]), dtype=X.dtype)
+    # DC and Nyquist stay 1, positive freqs multiplied by 2
+    h[:, 0] = 1.0
+    if n % 2 == 0:
+        h[:, -1] = 1.0
+        h[:, 1:-1] = 2.0
+    else:
+        h[:, 1:] = 2.0
+    return cp.fft.irfft(X * h, n=n, axis=-1)
+
+
+def compute_time_combined_misfit(obs_flat, syn_flat, n_traces, n_points,
+                                 l1_weight=0.5, l2_weight=0.5,
+                                 low_weight=1.0, high_weight=0.01,
+                                 return_details=False):
+    """Combined time-domain misfit: low group L1/L2 amplitude, high group correlation, full-band.
+    Misfit is accumulated per trace to keep correlation stable.
+    """
+    import numpy as _np
+    from scipy.signal import hilbert
+
+    low_sum = 0.0
+    high_sum = 0.0
+    for ti in range(n_traces):
+        s0 = ti * n_points
+        s1 = (ti + 1) * n_points
+        x = obs_flat[s0:s1]
+        y = syn_flat[s0:s1]
+        diff = x - y
+        l1 = _np.sum(_np.abs(diff))
+        l2 = _np.sum(diff * diff)
+        low_sum += (l1_weight * l1 + l2_weight * l2) / float(n_points)
+
+        if USE_ENVELOPE_CORRELATION_TIME:
+            ex = _np.abs(hilbert(x))
+            ey = _np.abs(hilbert(y))
+            sx = _np.std(ex)
+            sy = _np.std(ey)
+            if sx < FREQ_GROUP_MIN_STD or sy < FREQ_GROUP_MIN_STD:
+                mis = 1.0
+            else:
+                corr = _np.corrcoef(ex, ey)[0, 1]
+                mis = 1.0 - float(corr)
+        else:
+            sx = _np.std(x)
+            sy = _np.std(y)
+            if sx < FREQ_GROUP_MIN_STD or sy < FREQ_GROUP_MIN_STD:
+                mis = 1.0
+            else:
+                corr = _np.corrcoef(x, y)[0, 1]
+                mis = 1.0 - float(corr)
+        high_sum += mis
+
+    total = low_weight * low_sum + high_weight * high_sum
+    if return_details:
+        return total, {
+            'low_sum': low_sum,
+            'high_sum': high_sum,
+            'W_low': low_weight,
+            'W_high': high_weight,
+            'l1l2_sum': low_sum,
+            'corr_sum': high_sum,
+        }
+    return total
+
+
+def _print_wavelet_group_summary(fs_hz, level):
+    """One-shot summary of wavelet bands: frequency ranges and LOW/HIGH classification.
+    Uses the same inclusion mask and grouping threshold as compute_wavelet_misfit.
+    """
+    import numpy as _np
+    global _wavelet_summary_printed
+    if _wavelet_summary_printed or not SPECTRAL_BAND_SUMMARY:
+        return
+    band_include = _compute_band_inclusion_mask(fs_hz, level, WAVELET_PERIOD_MIN_S, WAVELET_PERIOD_MAX_S)
+    parts = []
+    # Band 0 (Approximation): [0, a_hi]
+    sL = 1 << (max(level, 1) - 1)
+    a_hi = fs_hz / (3.0 * sL)
+    if 0 < len(band_include) and band_include[0]:
+        grp = 'LOW ' if 0 < WAVELET_HIGHFREQ_START else 'HIGH'
+        parts.append(f"A:[0.000-{a_hi:.3f}]Hz->{grp}")
+    # Detail bands 1..level
+    for band_idx in range(1, level + 1):
+        if band_idx >= len(band_include) or not band_include[band_idx]:
+            continue
+        j = level - (band_idx - 1)
+        s = 1 << (j - 1)
+        flo = fs_hz / (3.0 * s)
+        fhi = 4.0 * fs_hz / (3.0 * s)
+        grp = 'LOW ' if band_idx < WAVELET_HIGHFREQ_START else 'HIGH'
+        parts.append(f"B{band_idx}:[{flo:.3f}-{fhi:.3f}]Hz->{grp}")
+    if parts:
+        # Respect the same cap used for spectral summary
+        to_show = parts if SPECTRAL_BAND_DIAG_MAX <= 0 else parts[:SPECTRAL_BAND_DIAG_MAX]
+    # Use the same label as spectral summary for consistency with main script
+    print("Spectral bands:", ", ".join(to_show))
+    _wavelet_summary_printed = True
+
+
+def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
+                                  d_obs_f, trace_rms, rng, subfault_distances,
+                                  warmup_moves=800,
+                                  step_slip=0.10, step_rake=10.0,
+                                  step_t1=0.20, step_t2=0.20, step_rup_vel=0.10,
+                                  target_uphill_accept=0.25,
+                                  Gss_f_list=None, Gds_f_list=None):
+    """Estimate a good T0 by sampling positive ΔE from random single-parameter proposals.
+    We set T0 so that the uphill acceptance probability at ΔE_median equals target_uphill_accept.
+    For Metropolis:   p = exp(-ΔE/T)         => T = ΔE / (-ln p)
+    For Heat-bath:    p = 1/(1+exp(ΔE/T))    => T = ΔE / ln((1-p)/p)
+    """
+    n_traces = N_STATIONS * N_COMPONENTS
+    pos_dEs = []
+
+    # Local copies to avoid changing caller state
+    d_syn_curr = d_syn.copy()
+    f_base = f_curr
+    contribs_local = list(contribs)
+
+    for _ in range(int(max(1, warmup_moves))):
+        sf = rng.integers(0, N_SUBFAULTS)
+        which = rng.integers(0, 5)
+        base = 4 * sf
+        dist = float(subfault_distances[sf])
+        params_k = [x[base+0], x[base+1], x[base+2], x[base+3], x[4*N_SUBFAULTS + sf]]  # rupture velocity stored
+        if which == 0:
+            params_k[0] = propose_param(rng, params_k[0], SLIP_BOUNDS, step_slip)
+        elif which == 1:
+            params_k[1] = propose_param(rng, params_k[1], RAKE_BOUNDS, step_rake, wrap=True)
+        elif which == 2:
+            params_k[2] = propose_param(rng, params_k[2], T1_BOUNDS, step_t1)
+        elif which == 3:
+            params_k[3] = propose_param(rng, params_k[3], T2_BOUNDS, step_t2)
+        else:
+            # Propose directly in rupture velocity space (m/s)
+            vmin = V_RUP_MIN * 1000.0
+            vmax = V_RUP_MAX * 1000.0
+            v_curr = max(float(params_k[4]), 1e-6)
+            v_prop = propose_param(rng, v_curr, (vmin, vmax), step_rup_vel)
+            params_k[4] = v_prop  # store velocity
+
+        # Compute delta contribution for this subfault
+        # Convert stored velocity to rupture time for forward model
+        t_eval = dist / max(params_k[4], 1e-6)
+        params_eval = (
+            params_k[0], params_k[1], params_k[2], params_k[3], t_eval
+        )
+        if Gss_f_list is not None and Gds_f_list is not None and Gss_f_list[sf] is not None:
+            contrib_new = subfault_forward_contrib_from_fft(params_eval, Gss_f_list[sf], Gds_f_list[sf])
+        else:
+            G_ss_k = G_matrix[:, 2*sf].reshape((n_traces, N_POINTS))
+            G_ds_k = G_matrix[:, 2*sf + 1].reshape((n_traces, N_POINTS))
+            contrib_new = subfault_forward_contrib(sf, params_eval, G_ss_k, G_ds_k)
+        delta = contrib_new - contribs_local[sf]
+
+        d_syn_prop = d_syn_curr + delta
+        d_syn_prop_f = apply_filter_if_needed(d_syn_prop)
+        f_prop_wave = compute_waveform_misfit(d_obs_f, d_syn_prop_f, trace_rms)
+        if REGULARIZE:
+            x_prop = x.copy()
+            x_prop[base+0] = params_k[0]
+            x_prop[base+1] = params_k[1]
+            x_prop[base+2] = params_k[2]
+            x_prop[base+3] = params_k[3]
+            x_prop[4*N_SUBFAULTS + sf] = params_k[4]  # store velocity
+            reg_prop = compute_regularization_terms(x_prop)
+            f_prop = f_prop_wave + reg_prop['total']
+        else:
+            f_prop = f_prop_wave
+        dE = f_prop - f_base
+        if dE > 0:
+            pos_dEs.append(dE)
+
+    if len(pos_dEs) < 5:
+        # Fallback: use |ΔE| median if few uphill moves sampled
+        all_dEs = np.array(pos_dEs if pos_dEs else [1.0], dtype=np.float64)
+        dE_med = float(np.median(np.abs(all_dEs)))
+        print(f"[T0 calibrate] Insufficient uphill samples (n={len(pos_dEs)}). Using fallback dE_med={dE_med:.3e}")
+    else:
+        dE_med = float(np.median(pos_dEs))
+        print(f"[T0 calibrate] Positive ΔE samples: n={len(pos_dEs)}, median={dE_med:.3e}")
+
+    p = float(target_uphill_accept)
+    p = min(max(p, 1e-3), 0.49)  # ensure < 0.5 for uphill-only acceptance
+    if ACCEPTANCE_MODE == 'metropolis':
+        T0 = dE_med / (-math.log(p)) if p > 0 else max(dE_med, 1e-6)
+    else:  # heatbath
+        denom = math.log((1.0 - p) / p)
+        T0 = dE_med / denom if denom > 1e-12 else max(dE_med, 1e-6)
+    print(f"[T0 calibrate] Target uphill accept={target_uphill_accept:.2f} => T0≈{T0:.3e}")
+    return T0
+
+
+def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip=0.0):
+    """
+    Run Simulated Annealing with optional Replica Exchange Parallel Tempering.
+
+    When USE_REPLICA_EXCHANGE=True:
+    - Each MPI rank runs at a different temperature
+    - Periodically attempts swaps between adjacent temperature replicas
+    - Returns rank-specific final model and globally best model (rank 0)
+    """
+
+    # ========================================
+    # MPI Initialization (if enabled)
+    # ========================================
+    comm = None
+    rank = 0
+    size = 1
+
+    if USE_REPLICA_EXCHANGE and HAS_MPI:
+        comm = MPI.COMM_WORLD
+        rank = comm.Get_rank()
+        size = comm.Get_size()
+
+        if rank == 0:
+            print(f"[MPI] Replica Exchange enabled: {size} replicas")
+    elif USE_REPLICA_EXCHANGE and not HAS_MPI:
+        print("WARNING: USE_REPLICA_EXCHANGE=True but mpi4py not available. Running single-process.")
+
+    # Make RNG seed rank-specific for independent sampling
+    seed = (RNG_SEED if RNG_SEED is not None else 42) + rank
+
+    def _logistic01(z):
+        """Numerically stable 1/(1+exp(z)).
+        Avoids overflow when z >> 0 and loss of precision when z << 0.
+        """
+        # Handle special cases (nan/inf) defensively
+        if not math.isfinite(z):
+            return 0.0 if z > 0 else 1.0
+        if z >= 0.0:
+            ez = math.exp(-z)
+            return ez / (1.0 + ez)  # when z is large, ez->0, result->0
+        else:
+            # z < 0: exp(z) is small, safe to compute directly
+            return 1.0 / (1.0 + math.exp(z))
+
+    rng = np.random.default_rng(seed)
+    bounds = build_bounds(subfault_distances)
+    n_params = len(bounds)
+    assert n_params == 5 * N_SUBFAULTS
+
+    # Initialize grid shape for smoothness regularization if enabled
+    global _reg_grid_shape
+    _reg_grid_shape = _infer_grid_shape_from_geom(fault_geom)
+
+    # Initial model
+    x = compute_initial_model(rng, bounds)
+
+    # Initialize baseline smoothness from initial model (for normalized regularization)
+    _init_smoothness_baseline(x)
+
+    # Decide GPU forward usage (requires cupy)
+    gpu_enabled = False
+    cp = None
+    if USE_GPU_FORWARD:
+        try:
+            import cupy as _cp
+            cp = _cp
+            gpu_enabled = True
+        except Exception:
+            gpu_enabled = False
+
+    # Observed data already filtered in main() if USE_FILTER=True, no need to filter again
+    d_obs_f = d_obs
+    n_traces = N_STATIONS * N_COMPONENTS
+    trace_rms = np.zeros(n_traces)
+
+    # Compute normalization factors: use max RMS across components per station
+    # This preserves relative amplitudes between components at the same station
+    for station_idx in range(N_STATIONS):
+        # Compute RMS for each component at this station
+        component_rms = []
+        for comp_idx in range(N_COMPONENTS):
+            trace_idx = station_idx * N_COMPONENTS + comp_idx
+            s = trace_idx * N_POINTS
+            e = (trace_idx + 1) * N_POINTS
+            val = float(np.sqrt(np.mean(d_obs_f[s:e]**2)))
+            component_rms.append(val if val > 1e-10 else 1.0)
+
+        # Use max RMS across components for this station
+        station_norm = max(component_rms)
+
+        # Apply same normalization factor to all components at this station
+        for comp_idx in range(N_COMPONENTS):
+            trace_idx = station_idx * N_COMPONENTS + comp_idx
+            trace_rms[trace_idx] = station_norm
+
+    # Build initial synthetic by summing per-subfault contribs
+    # Optional: precompute frequency-domain G per subfault (CPU or GPU)
+    Gss_f_list = Gds_f_list = None
+    Gss_f_list_gpu = Gds_f_list_gpu = None
+    if gpu_enabled:
+        try:
+            d_obs_gpu = cp.asarray(d_obs_f)
+            G_matrix_gpu = cp.asarray(G_matrix)
+            Gss_f_list_gpu, Gds_f_list_gpu = precompute_g_ffts_gpu(G_matrix_gpu, cp)
+            print("[GPU] Precomputed G FFTs for all subfaults")
+        except Exception as _e:
+            print(f"WARNING: GPU FFT precompute failed, disabling GPU forward: {_e}")
+            gpu_enabled = False
+            Gss_f_list_gpu = Gds_f_list_gpu = None
+    if not gpu_enabled:
+        if PRECOMPUTE_G_FFT:
+            try:
+                Gss_f_list, Gds_f_list = precompute_g_ffts(G_matrix)
+                print("Precomputed G FFTs for all subfaults")
+            except Exception as _e:
+                print(f"WARNING: failed to precompute G FFTs, falling back to on-the-fly FFTs: {_e}")
+                Gss_f_list = Gds_f_list = None
+
+    if gpu_enabled:
+        n_tr = N_STATIONS * N_COMPONENTS
+        contribs_gpu = []
+        for k in range(N_SUBFAULTS):
+            v_k = max(x[4*N_SUBFAULTS + k], 1e-6)
+            dist_k = float(subfault_distances[k])
+            t_k = dist_k / v_k
+            params_k = (
+                x[4*k + 0], x[4*k + 1], x[4*k + 2], x[4*k + 3], t_k
+            )
+            ck = subfault_forward_contrib_from_fft_gpu(params_k, Gss_f_list_gpu[k], Gds_f_list_gpu[k], cp)
+            contribs_gpu.append(ck)
+        d_syn_gpu = cp.sum(cp.stack(contribs_gpu, axis=0), axis=0)
+        d_syn_f = d_syn_gpu
+        # Persistent GPU buffers for misfit evaluation (avoid per-iteration allocs)
+        obs_flat_gpu = cp.empty(n_tr * N_POINTS_USED, dtype=cp.float64)
+        syn_flat_gpu = cp.empty_like(obs_flat_gpu)
+        tr_rms_gpu = cp.asarray(trace_rms)
+    else:
+        contribs = compute_per_subfault_contribs(x, G_matrix, Gss_f_list, Gds_f_list, subfault_distances)
+        d_syn = np.sum(contribs, axis=0)
+        d_syn_f = apply_filter_if_needed(d_syn)
+    # Initial misfit (waveform) and regularization
+    if gpu_enabled and USE_WAVELET_MISFIT and isinstance(WAVELET_TYPE, str) and WAVELET_TYPE.lower() in ("myw", "meyer-yamada", "meyer_yamada") and USE_GPU_MYW_ACCEL:
+        # Vectorized packing & normalization
+        obs_block = d_obs_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+        syn_block = d_syn_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+        if NORMALIZE_TRACES:
+            obs_block = obs_block / tr_rms_gpu[:, None]
+            syn_block = syn_block / tr_rms_gpu[:, None]
+        obs_flat_gpu[:] = obs_block.ravel()
+        syn_flat_gpu[:] = syn_block.ravel()
+        total, _low, _high = compute_myw_wavelet_misfit_gpu(
+            obs_flat_gpu, syn_flat_gpu, n_tr, N_POINTS_USED,
+            WAVELET_LEVEL, WAVELET_L1_WEIGHT, WAVELET_L2_WEIGHT,
+            WAVELET_HIGHFREQ_START, return_breakdown=True
+        )
+        f_wave = float(total)
+    elif gpu_enabled and USE_SPECTRAL_GROUP_MISFIT:
+        obs_block = d_obs_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+        syn_block = d_syn_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+        if NORMALIZE_TRACES:
+            obs_block = obs_block / tr_rms_gpu[:, None]
+            syn_block = syn_block / tr_rms_gpu[:, None]
+        obs_flat_gpu[:] = obs_block.ravel()
+        syn_flat_gpu[:] = syn_block.ravel()
+        f_wave, _det = compute_spectral_group_misfit_gpu(
+            obs_flat_gpu, syn_flat_gpu, n_tr, N_POINTS_USED,
+            l1_weight=WAVELET_L1_WEIGHT, l2_weight=WAVELET_L2_WEIGHT,
+            band_normalize_low=WAVELET_BAND_NORMALIZE_LOW,
+            low_weight=WAVELET_LOW_GROUP_WEIGHT, high_weight=WAVELET_HIGH_GROUP_WEIGHT,
+            return_details=True, cp=cp
+        )
+    elif gpu_enabled and USE_L1L2_CORR_TIME_MISFIT:
+        obs_block = d_obs_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+        syn_block = d_syn_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+        if NORMALIZE_TRACES:
+            obs_block = obs_block / tr_rms_gpu[:, None]
+            syn_block = syn_block / tr_rms_gpu[:, None]
+        obs_flat_gpu[:] = obs_block.ravel()
+        syn_flat_gpu[:] = syn_block.ravel()
+        f_wave, _det = compute_time_combined_misfit_gpu(
+            obs_flat_gpu, syn_flat_gpu, n_tr, N_POINTS_USED,
+            l1_weight=WAVELET_L1_WEIGHT, l2_weight=WAVELET_L2_WEIGHT,
+            low_weight=WAVELET_LOW_GROUP_WEIGHT, high_weight=WAVELET_HIGH_GROUP_WEIGHT,
+            return_details=True, cp=cp
+        )
+    elif gpu_enabled and (not USE_WAVELET_MISFIT) and (not USE_SPECTRAL_GROUP_MISFIT) and (not USE_L1L2_CORR_TIME_MISFIT):
+        # SSR fallback vectorized
+        obs_block = d_obs_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+        syn_block = d_syn_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+        if NORMALIZE_TRACES:
+            obs_block = obs_block / tr_rms_gpu[:, None]
+            syn_block = syn_block / tr_rms_gpu[:, None]
+        obs_flat_gpu[:] = obs_block.ravel()
+        syn_flat_gpu[:] = syn_block.ravel()
+        diff = obs_flat_gpu - syn_flat_gpu
+        f_wave = float(cp.dot(diff, diff).get())
+    else:
+        f_wave = compute_waveform_misfit(d_obs_f, d_syn_f, trace_rms)
+    reg = compute_regularization_terms(x)
+    f_curr = f_wave + reg['total']
+
+    x_best = x.copy()
+    f_best = f_curr
+    history = [(0, 0, f_curr)]
+
+    # Proposal step sizes (internal defaults; removed user-facing STEP_* settings)
+    step_slip = 0.10       # fraction of slip span
+    # Rake step: use a fraction of its span (hi-lo), not fixed degrees
+    step_rake_frac = 10.0 / float(RAKE_BOUNDS[1] - RAKE_BOUNDS[0])  # ~0.02778 for 10° over 360° span
+    step_rake = step_rake_frac * float(RAKE_BOUNDS[1] - RAKE_BOUNDS[0])  # absolute degrees used internally
+    step_t1 = 0.20         # fraction of T1 span
+    step_t2 = 0.20         # fraction of T2 span
+    step_rup_vel = 0.10    # fraction of velocity span [V_RUP_MIN,V_RUP_MAX]
+
+    # Optionally auto-calibrate initial T0 from a short warm-up (rank 0 only, then broadcast)
+    if CALIBRATE_T0:
+        if rank == 0:
+            # Ensure CPU-side arrays for calibration (function operates on CPU)
+            if gpu_enabled:
+                contribs_for_cal = compute_per_subfault_contribs(x, G_matrix, Gss_f_list, Gds_f_list, subfault_distances)
+                d_syn_for_cal = np.sum(contribs_for_cal, axis=0)
+            else:
+                contribs_for_cal = contribs
+                d_syn_for_cal = d_syn
+            T_cal = calibrate_initial_temperature(
+                x, bounds, G_matrix, contribs_for_cal, d_syn_for_cal, f_curr,
+                d_obs_f, trace_rms, rng, subfault_distances,
+                warmup_moves=WARMUP_MOVES,
+                step_slip=step_slip, step_rake=step_rake,
+                step_t1=step_t1, step_t2=step_t2, step_rup_vel=step_rup_vel,
+                target_uphill_accept=TARGET_UPHILL_ACCEPT,
+                Gss_f_list=Gss_f_list, Gds_f_list=Gds_f_list
+            )
+            print(f"Using calibrated T0={T_cal:.3e} (was {T0:.3e})")
+        else:
+            T_cal = None
+
+        # Broadcast calibrated T0 to all ranks
+        if USE_REPLICA_EXCHANGE and HAS_MPI:
+            T_cal = comm.bcast(T_cal, root=0)
+        T0_global = T_cal
+    else:
+        T0_global = T0
+
+    # ========================================
+    # Generate Temperature Ladder for Replica Exchange
+    # ========================================
+    if USE_REPLICA_EXCHANGE and size > 1:
+        if TEMPERATURE_LADDER_MODE == 'geometric':
+            # Geometric ladder: T_i = T0 * COOLING^i
+            # Rank 0 gets highest temp, rank (size-1) gets lowest
+            T = T0_global * (COOLING ** rank)
+        elif TEMPERATURE_LADDER_MODE == 'exponential_spacing':
+            # Exponential spacing in log-space between T0 and T_MIN
+            if size == 1:
+                T = T0_global
+            else:
+                log_T0 = np.log(T0_global)
+                log_Tmin = np.log(T_MIN)
+                log_T = log_T0 + (log_Tmin - log_T0) * rank / (size - 1)
+                T = np.exp(log_T)
+        else:
+            T = T0_global
+
+        if rank == 0:
+            print(f"[MPI] Temperature ladder ({TEMPERATURE_LADDER_MODE}):")
+            for r in range(size):
+                if TEMPERATURE_LADDER_MODE == 'geometric':
+                    T_r = T0_global * (COOLING ** r)
+                else:
+                    if size == 1:
+                        T_r = T0_global
+                    else:
+                        log_T0 = np.log(T0_global)
+                        log_Tmin = np.log(T_MIN)
+                        log_T_r = log_T0 + (log_Tmin - log_T0) * r / (size - 1)
+                        T_r = np.exp(log_T_r)
+                print(f"  Rank {r}: T = {T_r:.3e}")
+    else:
+        # Single process or USE_REPLICA_EXCHANGE=False: use standard cooling schedule
+        T = T0_global
+
+    outer = 0
+    total_moves = 0
+    ladder_cooling_active = COOL_REPLICA_LADDER
+
+    # Optional one-shot wavelet or spectral band summaries
+    if USE_WAVELET_MISFIT:
+        _print_wavelet_group_summary(FS, WAVELET_LEVEL)
+    elif USE_SPECTRAL_GROUP_MISFIT and SPECTRAL_BAND_SUMMARY:
+        # Trigger spectral summary generation inside spectral misfit on first call
+        # by forcing a no-op preview with dummy arrays would be heavy; instead, rely on
+        # the first compute_spectral_group_misfit invocation to print. No action here.
+        pass
+
+    # Proposal diagnostics for rupture velocity -> time conversion
+    v_span_kmps = (V_RUP_MAX - V_RUP_MIN)
+    sigma_v_kmps = step_rup_vel * v_span_kmps
+    v_ref_mps = 1000.0 * (0.5 * (V_RUP_MIN + V_RUP_MAX))
+    sigma_v_mps = 1000.0 * sigma_v_kmps
+    med_dist_m = float(np.median(subfault_distances))
+    sigma_t_s = med_dist_m / (v_ref_mps * v_ref_mps + 1e-30) * sigma_v_mps
+
+    print(f"Starting SA: T0={T:.3e}, Tmin={T_MIN:.3e}, cooling={COOLING}, outer={MAX_OUTER}, inner/Temp={INNER_PER_TEMP}")
+    print(f"  Rupture velocity proposal: σ_v ≈ {sigma_v_kmps:.3f} km/s ({step_rup_vel:.2f} of span {v_span_kmps:.2f} km/s)")
+    print(f"  Approx σ_t at median dist {med_dist_m/1000.0:.1f} km around v≈{v_ref_mps/1000.0:.2f} km/s: σ_t ≈ {sigma_t_s:.3f} s")
+
+    while T > T_MIN and outer < MAX_OUTER:
+        # Diagnostics counters for this temperature
+        accepted_this_temp = 0
+        uphill_prop = 0
+        uphill_acc = 0
+        downhill_prop = 0
+        downhill_acc = 0
+        for inner in range(INNER_PER_TEMP):
+            total_moves += 1
+            # Pick random subfault and parameter index (0..4)
+            sf = rng.integers(0, N_SUBFAULTS)
+            which = rng.integers(0, 5)
+            base = 4 * sf
+            # Current params for this subfault (rupture velocity stored)
+            params_k = [x[base+0], x[base+1], x[base+2], x[base+3], x[4*N_SUBFAULTS + sf]]
+            # Propose
+            if which == 0:
+                params_k[0] = propose_param(rng, params_k[0], SLIP_BOUNDS, step_slip)
+            elif which == 1:
+                params_k[1] = propose_param(rng, params_k[1], RAKE_BOUNDS, step_rake, wrap=True)
+            elif which == 2:
+                params_k[2] = propose_param(rng, params_k[2], T1_BOUNDS, step_t1)
+            elif which == 3:
+                params_k[3] = propose_param(rng, params_k[3], T2_BOUNDS, step_t2)
+            elif which == 4:
+                # Propose directly in rupture velocity space (m/s)
+                vmin = V_RUP_MIN * 1000.0
+                vmax = V_RUP_MAX * 1000.0
+                v_curr = max(float(params_k[4]), 1e-6)
+                v_prop = propose_param(rng, v_curr, (vmin, vmax), step_rup_vel)
+                params_k[4] = v_prop  # store velocity
+
+            # Convert stored velocity to rupture time for forward model
+            dist = float(subfault_distances[sf])
+            t_eval = dist / max(params_k[4], 1e-6)
+            params_eval = (
+                params_k[0], params_k[1], params_k[2], params_k[3], t_eval
+            )
+
+            # Compute delta contribution for this subfault
+            if gpu_enabled:
+                contrib_new_gpu = subfault_forward_contrib_from_fft_gpu(params_eval, Gss_f_list_gpu[sf], Gds_f_list_gpu[sf], cp)
+                contrib_old_gpu = contribs_gpu[sf]
+                delta_gpu = contrib_new_gpu - contrib_old_gpu
+                d_syn_prop_gpu = d_syn_gpu + delta_gpu
+                # Misfit on GPU when possible
+                if USE_WAVELET_MISFIT and isinstance(WAVELET_TYPE, str) and WAVELET_TYPE.lower() in ("myw", "meyer-yamada", "meyer_yamada") and USE_GPU_MYW_ACCEL:
+                    obs_block = d_obs_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+                    syn_block = d_syn_prop_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+                    if NORMALIZE_TRACES:
+                        obs_block = obs_block / tr_rms_gpu[:, None]
+                        syn_block = syn_block / tr_rms_gpu[:, None]
+                    obs_flat_gpu[:] = obs_block.ravel()
+                    syn_flat_gpu[:] = syn_block.ravel()
+                    total = compute_myw_wavelet_misfit_gpu(
+                        obs_flat_gpu, syn_flat_gpu, n_tr, N_POINTS_USED,
+                        WAVELET_LEVEL, WAVELET_L1_WEIGHT, WAVELET_L2_WEIGHT,
+                        WAVELET_HIGHFREQ_START, return_breakdown=False
+                    )
+                    f_prop_wave = float(total)
+                elif USE_SPECTRAL_GROUP_MISFIT:
+                    obs_block = d_obs_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+                    syn_block = d_syn_prop_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+                    if NORMALIZE_TRACES:
+                        obs_block = obs_block / tr_rms_gpu[:, None]
+                        syn_block = syn_block / tr_rms_gpu[:, None]
+                    obs_flat_gpu[:] = obs_block.ravel()
+                    syn_flat_gpu[:] = syn_block.ravel()
+                    f_prop_wave = compute_spectral_group_misfit_gpu(
+                        obs_flat_gpu, syn_flat_gpu, n_tr, N_POINTS_USED,
+                        l1_weight=WAVELET_L1_WEIGHT, l2_weight=WAVELET_L2_WEIGHT,
+                        band_normalize_low=WAVELET_BAND_NORMALIZE_LOW,
+                        low_weight=WAVELET_LOW_GROUP_WEIGHT, high_weight=WAVELET_HIGH_GROUP_WEIGHT,
+                        return_details=False, cp=cp
+                    )
+                elif USE_L1L2_CORR_TIME_MISFIT:
+                    obs_block = d_obs_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+                    syn_block = d_syn_prop_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+                    if NORMALIZE_TRACES:
+                        obs_block = obs_block / tr_rms_gpu[:, None]
+                        syn_block = syn_block / tr_rms_gpu[:, None]
+                    obs_flat_gpu[:] = obs_block.ravel()
+                    syn_flat_gpu[:] = syn_block.ravel()
+                    f_prop_wave = compute_time_combined_misfit_gpu(
+                        obs_flat_gpu, syn_flat_gpu, n_tr, N_POINTS_USED,
+                        l1_weight=WAVELET_L1_WEIGHT, l2_weight=WAVELET_L2_WEIGHT,
+                        low_weight=WAVELET_LOW_GROUP_WEIGHT, high_weight=WAVELET_HIGH_GROUP_WEIGHT,
+                        return_details=False, cp=cp
+                    )
+                elif (not USE_WAVELET_MISFIT) and (not USE_SPECTRAL_GROUP_MISFIT) and (not USE_L1L2_CORR_TIME_MISFIT):
+                    obs_block = d_obs_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+                    syn_block = d_syn_prop_gpu.reshape(n_tr, N_POINTS)[:, :N_POINTS_USED]
+                    if NORMALIZE_TRACES:
+                        obs_block = obs_block / tr_rms_gpu[:, None]
+                        syn_block = syn_block / tr_rms_gpu[:, None]
+                    obs_flat_gpu[:] = obs_block.ravel()
+                    syn_flat_gpu[:] = syn_block.ravel()
+                    diff = obs_flat_gpu - syn_flat_gpu
+                    f_prop_wave = float(cp.dot(diff, diff).get())
+                else:
+                    # Fallback to CPU for misfit modes without GPU path
+                    d_syn_prop = cp.asnumpy(d_syn_prop_gpu)
+                    f_prop_wave = compute_waveform_misfit(d_obs_f, d_syn_prop, trace_rms)
+            else:
+                if Gss_f_list is not None and Gds_f_list is not None and Gss_f_list[sf] is not None:
+                    contrib_new = subfault_forward_contrib_from_fft(params_eval, Gss_f_list[sf], Gds_f_list[sf])
+                else:
+                    G_ss_k = G_matrix[:, 2*sf].reshape((n_traces, N_POINTS))
+                    G_ds_k = G_matrix[:, 2*sf + 1].reshape((n_traces, N_POINTS))
+                    contrib_new = subfault_forward_contrib(sf, params_eval, G_ss_k, G_ds_k)
+                contrib_old = contribs[sf]
+                delta = contrib_new - contrib_old
+                d_syn_prop = d_syn + delta
+                d_syn_prop_f = apply_filter_if_needed(d_syn_prop)
+                f_prop_wave = compute_waveform_misfit(d_obs_f, d_syn_prop_f, trace_rms)
+            # Regularization on proposed x (apply params_k into a shallow copy)
+            if REGULARIZE:
+                x_prop = x.copy()
+                x_prop[base+0] = params_k[0]
+                x_prop[base+1] = params_k[1]
+                x_prop[base+2] = params_k[2]
+                x_prop[base+3] = params_k[3]
+                x_prop[4*N_SUBFAULTS + sf] = params_k[4]
+                reg_prop = compute_regularization_terms(x_prop)
+                f_prop = f_prop_wave + reg_prop['total']
+            else:
+                f_prop = f_prop_wave
+            dE = f_prop - f_curr
+
+            # Acceptance
+            accept = False
+            if ACCEPTANCE_MODE == 'metropolis':
+                if dE <= 0:
+                    accept = True
+                else:
+                    accept = (rng.random() < math.exp(-dE / T))
+            else:  # heatbath-like (logistic), compute stably
+                z = dE / max(T, 1e-300)
+                p = _logistic01(z)
+                accept = (rng.random() < p)
+
+            if dE > 0:
+                uphill_prop += 1
+            else:
+                downhill_prop += 1
+
+            if accept:
+                # Commit update
+                x[base+0] = params_k[0]
+                x[base+1] = params_k[1]
+                x[base+2] = params_k[2]
+                x[base+3] = params_k[3]
+                x[4*N_SUBFAULTS + sf] = params_k[4]
+                if gpu_enabled:
+                    contribs_gpu[sf] = contrib_new_gpu
+                    d_syn_gpu = d_syn_prop_gpu
+                    d_syn_f = d_syn_gpu
+                else:
+                    contribs[sf] = contrib_new
+                    d_syn = d_syn_prop
+                    d_syn_f = d_syn_prop_f
+                # Update current reg if enabled
+                if REGULARIZE:
+                    reg = reg_prop
+                f_curr = f_prop
+                # Track best
+                if f_curr < f_best:
+                    f_best = f_curr
+                    x_best = x.copy()
+                # Count accepted moves for diagnostics
+                accepted_this_temp += 1
+                if dE > 0:
+                    uphill_acc += 1
+                else:
+                    downhill_acc += 1
+            # else reject, keep current
+
+        outer += 1
+        history.append((outer, total_moves, f_curr))
+        acc_rate = accepted_this_temp / float(INNER_PER_TEMP)
+        rank_tag = f"[rank {rank:02d}] "
+        if SHOW_ACCEPTANCE_BREAKDOWN:
+            up_rate = (uphill_acc / uphill_prop) if uphill_prop > 0 else 0.0
+            down_rate = (downhill_acc / downhill_prop) if downhill_prop > 0 else 0.0
+            print(
+                f"{rank_tag}Temp step {outer:4d}: T={T:.4e} | misfit={f_curr:.6e} | best={f_best:.6e} | "
+                f"accept_rate={acc_rate:.3f} | uphill: {uphill_acc}/{uphill_prop} ({up_rate:.3f}) | "
+                f"downhill: {downhill_acc}/{downhill_prop} ({down_rate:.3f})"
+            )
+        else:
+            print(f"{rank_tag}Temp step {outer:4d}: T={T:.4e} | misfit={f_curr:.6e} | best={f_best:.6e} | accept_rate={acc_rate:.3f}")
+
+        # Detailed diagnostics: waveform breakdown and regularization components
+        try:
+            if gpu_enabled:
+                f_wave_curr, det = compute_waveform_misfit(d_obs_f, cp.asnumpy(d_syn_f), trace_rms, return_details=True)
+            else:
+                f_wave_curr, det = compute_waveform_misfit(d_obs_f, d_syn_f, trace_rms, return_details=True)
+            # Weighted contributions
+            # All misfit modes now return 'l1l2_sum' and 'corr_sum' for consistency
+            if USE_WAVELET_MISFIT or USE_SPECTRAL_GROUP_MISFIT or USE_L1L2_CORR_TIME_MISFIT:
+                l1l2_c = det.get('l1l2_sum', 0.0) * det.get('W_low', 0.0)
+                corr_c = det.get('corr_sum', 0.0) * det.get('W_high', 0.0)
+                band_str = f"L1L2={l1l2_c:.3e} Corr={corr_c:.3e}"
+            else:
+                low_c = det.get('low_sum', 0.0) * det.get('W_low', 0.0)
+                high_c = det.get('high_sum', 0.0) * det.get('W_high', 0.0)
+                band_str = f"low={low_c:.3e} high={high_c:.3e}"
+
+            if REGULARIZE:
+                reg_now = compute_regularization_terms(x)
+                slip_c = reg_now['slip']
+                rup_c = reg_now['rup']
+                mom_c = reg_now['moment']
+                # Ratios to waveform misfit (avoid div by zero)
+                denom = f_wave_curr if f_wave_curr != 0 else 1.0
+                print(
+                    f"  {rank_tag}components: wave={f_wave_curr:.6e} | {band_str} | "
+                    f"reg(slip={slip_c:.3e}, rup={rup_c:.3e}, moment={mom_c:.3e}) | "
+                    f"ratios s/w={slip_c/denom:.3f} r/w={rup_c/denom:.3f} m/w={mom_c/denom:.3f}"
+                )
+            else:
+                print(f"  {rank_tag}components: wave={f_wave_curr:.6e} | {band_str}")
+        except Exception:
+            # Keep logging robust; skip breakdown errors
+            pass
+
+        # Checkpointing: save the globally best model once per cadence (rank 0 only)
+        if CHECKPOINT_EVERY_SWEEPS and outer % int(max(1, CHECKPOINT_EVERY_SWEEPS)) == 0:
+            try:
+                if USE_REPLICA_EXCHANGE and HAS_MPI and size > 1:
+                    # Gather all f_best and pick global best
+                    f_list = comm.allgather(f_best)
+                    best_rank = int(np.argmin(f_list))
+                    x_list = comm.gather(x_best, root=0)
+                    if rank == 0:
+                        x_global_best = x_list[best_rank]
+                        base = CHECKPOINT_BASENAME
+                        fname_ckpt = f"{base}_global_ckpt_{outer:04d}.txt"
+                        save_model_to_file(x_global_best, fault_geom, strike, dip, fname_ckpt, subfault_distances)
+                else:
+                    # Single-rank case
+                    base = CHECKPOINT_BASENAME
+                    fname_ckpt = f"{base}_ckpt_{outer:04d}.txt"
+                    save_model_to_file(x_best, fault_geom, strike, dip, fname_ckpt, subfault_distances)
+            except Exception as _e:
+                print(f"WARNING: checkpoint save failed at step {outer}: {_e}")
+
+        # ========================================
+        # Replica Exchange: Attempt swaps between adjacent temperature replicas
+        # ========================================
+        if USE_REPLICA_EXCHANGE and HAS_MPI and size > 1 and outer % EXCHANGE_INTERVAL == 0:
+            # Decide which pairs to attempt swaps: even or odd pairs
+            # Even pairs: (0,1), (2,3), (4,5), ...
+            # Odd pairs:  (1,2), (3,4), (5,6), ...
+            if EXCHANGE_EVEN_ODD:
+                # Alternate: even outer steps try even pairs, odd steps try odd pairs
+                offset = outer % 2
+            else:
+                # Always try even pairs
+                offset = 0
+
+            # Determine if this rank participates in a swap
+            partner = -1
+            if rank % 2 == offset:
+                # This rank is the lower index of a pair
+                if rank + 1 < size:
+                    partner = rank + 1
+            elif rank % 2 == (1 - offset):
+                # This rank is the higher index of a pair
+                if rank - 1 >= 0:
+                    partner = rank - 1
+
+            if partner >= 0:
+                # Swap proposal between rank and partner
+                # Metropolis criterion: P(swap) = min(1, exp((β_i - β_j)(E_j - E_i)))
+                # where β = 1/T, lower rank has higher T (lower β)
+
+                beta_i = 1.0 / T
+                # Get partner's temperature using simple send/recv (lower rank sends first)
+                if rank < partner:
+                    comm.send(T, dest=partner, tag=10)
+                    T_partner = comm.recv(source=partner, tag=10)
+                else:
+                    T_partner = comm.recv(source=partner, tag=10)
+                    comm.send(T, dest=partner, tag=10)
+                beta_j = 1.0 / T_partner
+
+                # Exchange current energies (lower rank sends first)
+                E_i = f_curr
+                if rank < partner:
+                    comm.send(E_i, dest=partner, tag=11)
+                    E_j = comm.recv(source=partner, tag=11)
+                else:
+                    E_j = comm.recv(source=partner, tag=11)
+                    comm.send(E_i, dest=partner, tag=11)
+
+                # Compute swap acceptance probability
+                delta_beta = beta_j - beta_i
+                delta_E = E_j - E_i
+
+                # Swap criterion: exp(Δβ * ΔE)
+                log_prob_swap = delta_beta * delta_E
+
+                # Both ranks must agree on swap outcome (use rank of lower index to decide)
+                if rank < partner:
+                    # Lower rank decides
+                    accept_swap = (log_prob_swap >= 0.0) or (rng.uniform(0, 1) < math.exp(log_prob_swap))
+                    # Send decision to partner
+                    comm.send(accept_swap, dest=partner, tag=12)
+                else:
+                    # Higher rank receives decision
+                    accept_swap = comm.recv(source=partner, tag=12)
+
+                # Log exchange attempt (only from lower rank to avoid duplicates)
+                if rank < partner:
+                    if accept_swap:
+                        print(f"[MPI] Replica exchange: rank {rank} ↔ {partner} ACCEPTED (T={T:.3e}↔{T_partner:.3e}, ΔE={E_j-E_i:.3e}, prob={min(1.0, math.exp(log_prob_swap)):.3f})")
+                    else:
+                        print(f"[MPI] Replica exchange: rank {rank} ↔ {partner} REJECTED (T={T:.3e}↔{T_partner:.3e}, ΔE={E_j-E_i:.3e}, prob={min(1.0, math.exp(log_prob_swap)):.3f})")
+
+                if accept_swap:
+                    # Exchange states using simple send/recv (lower rank sends first)
+                    if rank < partner:
+                        comm.send(x.copy(), dest=partner, tag=13)
+                        x_recv = comm.recv(source=partner, tag=13)
+                        comm.send(x_best.copy(), dest=partner, tag=14)
+                        x_best_recv = comm.recv(source=partner, tag=14)
+                        comm.send(f_curr, dest=partner, tag=15)
+                        f_curr = comm.recv(source=partner, tag=15)
+                        comm.send(f_best, dest=partner, tag=16)
+                        f_best = comm.recv(source=partner, tag=16)
+                    else:
+                        x_recv = comm.recv(source=partner, tag=13)
+                        comm.send(x.copy(), dest=partner, tag=13)
+                        x_best_recv = comm.recv(source=partner, tag=14)
+                        comm.send(x_best.copy(), dest=partner, tag=14)
+                        f_curr = comm.recv(source=partner, tag=15)
+                        comm.send(f_curr, dest=partner, tag=15)
+                        f_best = comm.recv(source=partner, tag=16)
+                        comm.send(f_best, dest=partner, tag=16)
+
+                    x[:] = x_recv
+                    x_best[:] = x_best_recv
+
+                    # Update synthetic waveform and contributions after swap
+                    if gpu_enabled:
+                        # Recompute all contributions for new state
+                        contribs_gpu = []
+                        for k in range(N_SUBFAULTS):
+                            params_k = (
+                                x[4*k + 0], x[4*k + 1], x[4*k + 2], x[4*k + 3], x[4*N_SUBFAULTS + k]
+                            )
+                            ck = subfault_forward_contrib_from_fft_gpu(params_k, Gss_f_list_gpu[k], Gds_f_list_gpu[k], cp)
+                            contribs_gpu.append(ck)
+                        d_syn_gpu = cp.sum(cp.stack(contribs_gpu, axis=0), axis=0)
+                    else:
+                        contribs = compute_per_subfault_contribs(x, G_matrix, Gss_f_list, Gds_f_list, subfault_distances)
+                        d_syn = np.sum(contribs, axis=0)
+
+            # Barrier to ensure all ranks finish exchanges before proceeding
+            comm.Barrier()
+
+        # Temperature update:
+        # In replica exchange: optionally keep ladder fixed for most of run, then enable cooling late
+        # Other ranks stay at ladder temperature to preserve exchange spacing
+        # In standard SA: single temperature cools each step
+        ladder_cooling_now = ladder_cooling_active
+        if USE_REPLICA_EXCHANGE and size > 1:
+            # Check if we should enable cooling mid-run
+            if not ladder_cooling_active:
+                trigger = False
+                if COOL_REPLICA_LADDER_AFTER_STEP is not None and outer >= COOL_REPLICA_LADDER_AFTER_STEP:
+                    trigger = True
+                elif COOL_REPLICA_LADDER_AFTER_FRAC is not None:
+                    trigger_step = int(MAX_OUTER * COOL_REPLICA_LADDER_AFTER_FRAC)
+                    if outer >= trigger_step:
+                        trigger = True
+                if trigger:
+                    ladder_cooling_active = True
+                    ladder_cooling_now = True
+                    if rank == 0:
+                        print(f"[MPI] Enabling ladder cooling at outer {outer} (COOL_REPLICA_LADDER_AFTER_*)")
+
+            if ladder_cooling_now and rank == 0:
+                T *= COOLING
+        else:
+            T *= COOLING
+
+    # ========================================
+    # Final Model Collection and Best Model Selection
+    # ========================================
+
+    # Save rank-specific final model
+    try:
+        if USE_REPLICA_EXCHANGE and HAS_MPI and size > 1:
+            fname_rank = f"{CHECKPOINT_BASENAME}_rank{rank:02d}.txt"
+            save_model_to_file(x_best, fault_geom, strike, dip, fname_rank, subfault_distances)
+            if rank == 0:
+                print(f"Rank {rank}: Saved final best model to {fname_rank} (E={f_best:.6e})")
+        else:
+            fname_final = f"{CHECKPOINT_BASENAME}.txt"
+            save_model_to_file(x_best, fault_geom, strike, dip, fname_final, subfault_distances)
+            print(f"Saved final best model to {fname_final}")
+    except Exception as _e:
+        print(f"WARNING: failed to save final model: {_e}")
+
+    # Gather all best energies to rank 0 and identify global best
+    if USE_REPLICA_EXCHANGE and HAS_MPI and size > 1:
+        all_f_best = comm.gather(f_best, root=0)
+        all_x_best = comm.gather(x_best.copy(), root=0)
+
+        if rank == 0:
+            # Find globally best model
+            idx_global_best = int(np.argmin(all_f_best))
+            x_global_best = all_x_best[idx_global_best]
+            f_global_best = all_f_best[idx_global_best]
+
+            print(f"\n[MPI] Global best model found at rank {idx_global_best}: E = {f_global_best:.6e}")
+
+            # Save global best model
+            try:
+                fname_global = f"{CHECKPOINT_BASENAME}_best.txt"
+                save_model_to_file(x_global_best, fault_geom, strike, dip, fname_global, subfault_distances)
+                print(f"Saved global best model to {fname_global}")
+            except Exception as _e:
+                print(f"WARNING: failed to save global best model: {_e}")
+
+            # Print per-rank summary
+            print("\nPer-rank best energies:")
+            for r in range(size):
+                print(f"  Rank {r}: E = {all_f_best[r]:.6e}")
+
+    return SAResult(x_best=x_best, f_best=f_best, history=history)
+
+
+# -------------
+# IO helpers
+# -------------
+
+def get_fault_params(fault_file):
+    params = {}
+    try:
+        with open(fault_file, 'r') as f:
+            for line in f:
+                if line.startswith('# strike_deg:'):
+                    params['strike'] = float(line.split(':')[1].strip())
+                if line.startswith('# dip_deg:'):
+                    params['dip'] = float(line.split(':')[1].strip())
+                if 'strike' in params and 'dip' in params:
+                    return params
+    except Exception:
+        pass
+    return None
+
+
+def save_model_to_file(params_flat, fault_geom, strike, dip, output_filename, subfault_distances=None):
+    try:
+        slip_params = params_flat[0:N_SUBFAULTS * 4].reshape((N_SUBFAULTS, 4))
+        rupture_velocities = params_flat[N_SUBFAULTS * 4:]
+        slips_m = slip_params[:, 0]
+        rakes = slip_params[:, 1]
+        t1s = slip_params[:, 2]
+        t2s = slip_params[:, 3]
+        slips_cm = slips_m * 100.0
+        with open(output_filename, 'w') as f:
+            f.write("# Inverted Finite-Fault Model (SA Heat-bath)\n")
+            f.write(f"# Generated by sa_inversion_heatbath.py\n")
+            f.write("#\n")
+            f.write(
+                "#     Lat.       Lon.            depth(km)   slip(cm)          rake     strike            dip    rupture_initial_time(s)  rise_time_starting(s)  rise_time_ending(s)\n"
+            )
+            for k in range(N_SUBFAULTS):
+                lat = fault_geom[k, 1] if fault_geom is not None else 0.0
+                lon = fault_geom[k, 0] if fault_geom is not None else 0.0
+                depth = fault_geom[k, 2] if fault_geom is not None else 0.0
+                dist_k = float(subfault_distances[k]) if subfault_distances is not None else 1.0
+                rup_time = dist_k / max(rupture_velocities[k], 1e-6)
+                f.write(
+                    f"{lat:10.5f} {lon:13.5f} {depth:15.5f} "
+                    f"{slips_cm[k]:10.5f} {rakes[k]:13.5f} "
+                    f"{strike:13.5f} {dip:13.5f} "
+                    f"{rup_time:13.5f} {t1s[k]:13.5f} {t2s[k]:13.5f}\n"
+                )
+        print(f"Saved {output_filename}")
+    except Exception as e:
+        print(f"Failed to save model {output_filename}: {e}")
+
+
+# -------------
+# Regularization helpers
+# -------------
+
+# Cached/inferred grid shape for smoothness regularization
+_reg_grid_shape = None  # (nrows, ncols) or None for 1D chain
+_slip_smooth0 = None     # baseline mean smoothness (slip)
+_rup_smooth0 = None      # baseline mean smoothness (rupture time/velocity)
+
+def _infer_grid_shape_from_geom(fault_geom):
+    """Infer (nrows, ncols) from fault geometry by grouping unique depths.
+    If inference fails, return None.
+    """
+    try:
+        # Prefer explicit grid config (GRID_NY rows, GRID_NX cols)
+        if GRID_NX and GRID_NY and (GRID_NX * GRID_NY == N_SUBFAULTS):
+            return (int(GRID_NY), int(GRID_NX))
+        if fault_geom is None or len(fault_geom) != N_SUBFAULTS:
+            return None
+        depths = np.asarray(fault_geom[:, 2], dtype=float)
+        # Round depth to mitigate tiny numeric differences
+        uniq = np.unique(np.round(depths, 3))
+        nrows = int(len(uniq))
+        if nrows <= 0:
+            return None
+        if N_SUBFAULTS % nrows != 0:
+            return None
+        ncols = int(N_SUBFAULTS // nrows)
+        if ncols <= 0:
+            return None
+        return (nrows, ncols)
+    except Exception:
+        return None
+
+
+def _smoothness_penalty(vec, grid_shape, penalize_type='slip'):
+    """Compute smoothness penalty with appropriate boundary conditions.
+
+    Args:
+        vec: parameter vector (slips or rupture velocities)
+        grid_shape: (nrows, ncols) or None for 1D
+        penalize_type: 'slip' (zero-padding) or 'rup' (no padding, interior only)
+
+    For slip (penalize_type='slip'):
+    - Pad grid with zeros on all sides (boundary condition: zero slip at edges)
+    - Edge subfaults penalized for deviating from zero through padded neighbors
+
+    For rupture velocity (penalize_type='rup'):
+    - No padding; compute differences only between interior neighbors on velocity field
+    - Optional second-order differences can be added for stricter smoothness
+
+    Returns (sum_sq, num_diffs).
+    """
+    v = np.asarray(vec, dtype=float)
+    if grid_shape is None:
+        # 1D chain: differences between consecutive elements
+        if v.size <= 1:
+            return 0.0, 0
+        diff = np.diff(v)
+        return float(np.sum(diff * diff)), int(len(diff))
+
+    nrows, ncols = grid_shape
+    if nrows * ncols != v.size or nrows <= 0 or ncols <= 0:
+        # Fallback to 1D if mismatch
+        if v.size <= 1:
+            return 0.0, 0
+        diff = np.diff(v)
+        return float(np.sum(diff * diff)), int(len(diff))
+
+    mat = v.reshape((nrows, ncols))
+
+    if penalize_type == 'slip':
+        # Pad with zeros on all sides (boundary condition: zero slip at edges)
+        padded = np.pad(mat, pad_width=1, mode='constant', constant_values=0.0)
+
+        sum_sq = 0.0
+        num = 0
+
+        # Horizontal differences (between adjacent columns in padded grid)
+        d_h = padded[:, 1:] - padded[:, :-1]
+        sum_sq += float(np.sum(d_h * d_h))
+        num += int(d_h.size)  # (nrows+2) * (ncols+1)
+
+        # Vertical differences (between adjacent rows in padded grid)
+        d_v = padded[1:, :] - padded[:-1, :]
+        sum_sq += float(np.sum(d_v * d_v))
+        num += int(d_v.size)  # (nrows+1) * (ncols+2)
+
+        return sum_sq, num
+    else:
+        # For rupture time: no padding. First-order (gradient) smoothness, optionally plus second-order.
+        sum_sq = 0.0
+        num = 0
+
+        # First-order horizontal differences
+        if ncols > 1:
+            d_h = mat[:, 1:] - mat[:, :-1]
+            sum_sq += float(np.sum(d_h * d_h))
+            num += int(d_h.size)
+
+        # First-order vertical differences
+        if nrows > 1:
+            d_v = mat[1:, :] - mat[:-1, :]
+            sum_sq += float(np.sum(d_v * d_v))
+            num += int(d_v.size)
+
+        # Optional second-order (curvature) smoothness for stricter enforcement
+        if 'SECOND_ORDER_RUPTURE_SMOOTHING' in globals() and SECOND_ORDER_RUPTURE_SMOOTHING:
+            # Horizontal second differences
+            if ncols > 2:
+                dd_h = mat[:, :-2] - 2.0 * mat[:, 1:-1] + mat[:, 2:]
+                sum_sq += float(np.sum(dd_h * dd_h))
+                num += int(dd_h.size)
+            # Vertical second differences
+            if nrows > 2:
+                dd_v = mat[:-2, :] - 2.0 * mat[1:-1, :] + mat[2:, :]
+                sum_sq += float(np.sum(dd_v * dd_v))
+                num += int(dd_v.size)
+
+        return sum_sq, num
+
+def _compute_moment_from_slip(slips_m):
+    """Compute scalar seismic moment M0 = mu * area * sum(slip) if geometry is provided.
+    Returns (M0, area_m2). If area not defined, returns (None, None).
+    """
+    if SUBFAULT_LENGTH_KM is None or SUBFAULT_WIDTH_KM is None:
+        return None, None
+    try:
+        area_m2 = float(SUBFAULT_LENGTH_KM) * 1e3 * float(SUBFAULT_WIDTH_KM) * 1e3
+        M0 = float(RIGIDITY_PA) * area_m2 * float(np.sum(slips_m))
+        return M0, area_m2
+    except Exception:
+        return None, None
+
+
+def compute_regularization_terms(x):
+    """Compute regularization terms for current parameter vector x.
+    Returns dict with keys: slip, rup, moment, total.
+    Normalization:
+            - If NORMALIZE_PENALTIES: divide slip and rup smoothness by number of differences
+                and normalize by the baseline smoothness of the initial model (dimensionless)
+      - Moment term: if MOMENT_TARGET provided, use ((M0 - MOMENT_TARGET)/MOMENT_TARGET)^2
+                     else 0.
+    """
+    if not REGULARIZE:
+        return {'slip': 0.0, 'rup': 0.0, 'moment': 0.0, 'total': 0.0}
+
+    slips = x[0:4 * N_SUBFAULTS:4]
+    rups = x[4 * N_SUBFAULTS:4 * N_SUBFAULTS + N_SUBFAULTS]
+
+    # Smoothness-based penalties when NORMALIZE_PENALTIES=True (and normalized by number of diffs)
+    # Magnitude-based L2 penalties when NORMALIZE_PENALTIES=False
+    global _reg_grid_shape
+    if NORMALIZE_PENALTIES:
+        s_sum, s_num = _smoothness_penalty(slips, _reg_grid_shape, penalize_type='slip')
+        r_sum, r_num = _smoothness_penalty(rups, _reg_grid_shape, penalize_type='rup')
+        slip_mean = (s_sum / float(max(1, s_num))) if s_num > 0 else 0.0
+        rup_mean = (r_sum / float(max(1, r_num))) if r_num > 0 else 0.0
+        # Normalize by initial-model smoothness baselines if available
+        slip_ref = _slip_smooth0 if _slip_smooth0 is not None else 1.0
+        rup_ref = _rup_smooth0 if _rup_smooth0 is not None else 1.0
+        slip_term = slip_mean / float(max(SMOOTH_BASELINE_EPS, slip_ref))
+        rup_term = rup_mean / float(max(SMOOTH_BASELINE_EPS, rup_ref))
+    else:
+        slip_term = float(np.sum(slips * slips))
+        rup_term = float(np.sum(rups * rups))
+
+    slip_pen = LAMBDA_SLIP * slip_term
+    rup_pen = LAMBDA_RUP * rup_term
+
+    # Moment constraint
+    moment_pen = 0.0
+    if USE_MOMENT_CONSTRAINT and MOMENT_TARGET is not None:
+        M0, _ = _compute_moment_from_slip(slips)
+        if M0 is not None and MOMENT_TARGET not in (0, 0.0):
+            rel = (M0 - float(MOMENT_TARGET)) / float(MOMENT_TARGET)
+            moment_pen = LAMBDA_MOMENT * float(rel * rel)
+
+    total = slip_pen + rup_pen + moment_pen
+    return {'slip': slip_pen, 'rup': rup_pen, 'moment': moment_pen, 'total': total}
+
+
+# -------------
+# Main
+# -------------
+
+def main():
+    # Get MPI rank for conditional output
+    rank = 0
+    if USE_REPLICA_EXCHANGE and HAS_MPI:
+        try:
+            comm = MPI.COMM_WORLD
+            rank = comm.Get_rank()
+        except Exception:
+            pass
+
+    # Only rank 0 prints startup info
+    if rank == 0:
+        if USE_REPLICA_EXCHANGE and HAS_MPI:
+            print("\n[MPI] Starting Replica Exchange Parallel Tempering SA")
+        else:
+            print("\nStarting Standard Simulated Annealing")
+
+    # Load inputs (all ranks load independently)
+    if rank == 0:
+        print("Loading Green's function matrix...")
+    G_matrix = np.load(GREEN_FUNCTIONS_FILE)
+    if rank == 0:
+        print("Loading observed data...")
+    d_obs = np.loadtxt(OBSERVED_VELOCITY_FILE)
+    if rank == 0:
+        print("Loading subfault distances...")
+    subfault_distances = np.loadtxt(SUBFAULT_DISTANCES_FILE, skiprows=2)
+    if subfault_distances.ndim > 1:
+        subfault_distances = subfault_distances.flatten()
+
+    # Pre-filter Green's functions and observed data if USE_FILTER=True
+    # This enables GPU acceleration with filtered waveforms
+    if USE_FILTER:
+        G_matrix = prefilter_green_functions(G_matrix)
+        # Also filter observed data once
+        fs = 1.0 / DT
+        nyq = 0.5 * fs
+        Wn = LOWPASS_CUTOFF_HZ / nyq
+        b, a = butter(FILTER_ORDER, Wn, btype='lowpass')
+        n_traces = N_STATIONS * N_COMPONENTS
+        d_obs_filt = np.zeros_like(d_obs)
+        for i in range(n_traces):
+            s = i * N_POINTS
+            e = (i + 1) * N_POINTS
+            d_obs_filt[s:e] = filtfilt(b, a, d_obs[s:e])
+        d_obs = d_obs_filt
+        if rank == 0:
+            print("Green's functions and observed data pre-filtered.")
+        if USE_GPU_FORWARD:
+            if rank == 0:
+                print("GPU acceleration enabled with pre-filtered data.")
+
+    # Optional geometry for saving
+    fault_geom = None
+    strike = 0.0
+    dip = 0.0
+    try:
+        fault_geom = np.loadtxt(FAULT_GEOMETRY_FILE, skiprows=14, usecols=(1, 2, 3))
+        params = get_fault_params(FAULT_GEOMETRY_FILE)
+        if params:
+            strike = params['strike']
+            dip = params['dip']
+    except Exception as e:
+        if rank == 0:
+            print(f"WARNING: could not load {FAULT_GEOMETRY_FILE}: {e}")
+
+    # Run SA (replica exchange if enabled, standard otherwise)
+    result = run_sa(G_matrix, d_obs, subfault_distances, fault_geom=fault_geom, strike=strike, dip=dip)
+
+    if rank == 0:
+        print("\n--- SA Complete ---")
+        print(f"Best SSR from rank 0: {result.f_best:.6e}")
+
+
+if __name__ == '__main__':
+    main()
+
+
