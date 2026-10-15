@@ -16,15 +16,20 @@ def main():
     args.output=args.output.resolve();args.output.mkdir(parents=True,exist_ok=False)
     forward=configure_annealer(annealer,config,root,args.chain_id)
     annealer.USE_GPU_FORWARD=not args.cpu;annealer.REQUIRE_GPU=not args.cpu
+    annealer.USE_GPU_MYW_ACCEL=not args.cpu
     gpu=None
     if not args.cpu:
         import cupy as cp
         cp.cuda.Device(0).use();cp.arange(2).sum().item()
         gpu={'cupy_version':cp.__version__,'name':cp.cuda.runtime.getDeviceProperties(0)['name'].decode()}
-    objective_settings={'normalization':'station_max_component_rms' if annealer.NORMALIZE_TRACES else 'none',
+    objective_settings={'misfit':config.get('misfit','time'),'normalization':'station_max_component_rms' if annealer.NORMALIZE_TRACES else 'none',
        'residual_unit':'dimensionless' if annealer.NORMALIZE_TRACES else config.get('unnormalized_velocity_unit','m/s'),
        'l1_weight_for_si_arrays':annealer.WAVELET_L1_WEIGHT,'squared_l2_weight_for_si_arrays':annealer.WAVELET_L2_WEIGHT,
        'correlation_weight':annealer.WAVELET_HIGH_GROUP_WEIGHT,'saved_waveform_unit':'m/s'}
+    if annealer._reciprocal_wavelet is not None:
+        objective_settings['wavelet']=annealer._reciprocal_wavelet.metadata
+        if not any(b['group']=='correlation' for b in annealer._reciprocal_wavelet.bands):
+            objective_settings['correlation_weight']=0.
     manifest={'config':config,'objective_settings':objective_settings,'chain_id':args.chain_id,'seed':annealer.RNG_SEED,'gpu':gpu,
               'started_epoch':time.time(),'job_id':os.environ.get('SLURM_JOB_ID'),
               'code_sha256':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in Path(__file__).parent.glob('*.py')}}
@@ -46,6 +51,8 @@ def main():
         component_rms=np.sqrt(np.mean(obs[:,:nfit]**2,axis=1))
         component_rms=np.where(component_rms>1e-10,component_rms,1.)
         norms=component_rms.reshape(config['n_stations'],3).max(axis=1).repeat(3)
+    # This verification must use NumPy even when the annealer used a GPU.
+    annealer.USE_GPU_MYW_ACCEL=False
     wave=annealer.compute_waveform_misfit(obs.ravel(),predicted.ravel(),norms)
     reg=annealer.compute_regularization_terms(result.x_best);actual=wave+reg['total']
     if not np.isfinite(predicted).all() or not np.isclose(actual,result.f_best,rtol=2e-5,atol=2e-6):

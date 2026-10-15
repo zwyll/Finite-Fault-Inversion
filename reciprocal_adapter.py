@@ -102,6 +102,8 @@ def configure_annealer(module,config,root,chain_id=0):
     unit_mps=1. if normalize or unit=='m/s' else .01
     module.WAVELET_L1_WEIGHT=.5/unit_mps;module.WAVELET_L2_WEIGHT=.5/(unit_mps*unit_mps)
     module.WAVELET_LOW_GROUP_WEIGHT=1.;module.WAVELET_HIGH_GROUP_WEIGHT=.1
+    from reciprocal_wavelet import configure_wavelet
+    configure_wavelet(module,config)
     module.USE_REPLICA_EXCHANGE=False
     for key,target in [('slip_m','SLIP_BOUNDS'),('rake_deg','RAKE_BOUNDS'),('t1_s','T1_BOUNDS'),('t2_s','T2_BOUNDS')]:
         setattr(module,target,tuple(config['bounds'][key]))

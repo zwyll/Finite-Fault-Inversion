@@ -143,7 +143,8 @@ are not distributed with this repository.
 
 All fields shown are required except `schema` (currently informational),
 `normalize_traces` (default `true`), `unnormalized_velocity_unit` (default
-`"m/s"`), and
+`"m/s"`), `misfit` (default `"time"`), `wavelet` (optional settings for
+`misfit="wavelet"`), and
 `synthetic_highpass_hz` (omission also disables the high-pass). Frequencies are
 in Hz and must be between zero and Nyquist; orders are positive integers. Rise
 duration bounds must be positive; slip and rupture velocity must be nonnegative
@@ -183,7 +184,7 @@ identical for every station, not RMS or peak normalization. The `"cm/s"` option
 requires `normalize_traces=false`; combining it with normalization is rejected.
 All input/kernel/forward/saved waveform arrays remain in SI units (m/s).
 
-For each trace, the waveform objective is `0.5*mean(abs(e)) +
+For the default `misfit="time"`, each trace's waveform objective is `0.5*mean(abs(e)) +
 0.5*mean(e**2) + 0.1*(1-correlation)`, summed over all traces. Here `e` is
 the residual divided by the station RMS when normalization is on, or the
 physical residual expressed in the selected velocity unit when it is off.
@@ -197,7 +198,73 @@ turning off normalization in m/s without checking the term magnitudes can
 make the amplitude terms negligible. Choose and document the velocity unit
 and prior weights together. Objectives with different normalization/units
 are not directly comparable; compare predictions using common physical
-waveform metrics. No wavelet or spectral-group objective is enabled.
+waveform metrics. Spectral-group misfit is not enabled by this adapter.
+
+### Optional wavelet objective
+
+Set `"misfit": "wavelet"` to use the Meyer–Yamada transform on the same
+fitting window. NumPy and CuPy use the same Fortran-style FFT coefficient
+construction; PyWavelets is not required. Example:
+
+```json
+{
+  "misfit": "wavelet",
+  "normalize_traces": false,
+  "unnormalized_velocity_unit": "cm/s",
+  "wavelet": {
+    "level": 9,
+    "frequency_min_hz": 0.1,
+    "frequency_max_hz": 1.0,
+    "correlation_start_hz": null
+  }
+}
+```
+
+This is an addition to the complete case configuration above. Optional fields:
+
+- `level`: integer, default 9, from 1 through `log2(nfft)-2`, where `nfft` is
+  the next power of two at least as large as the fitted sample count. Invalid
+  levels are rejected, not silently truncated. Higher levels add higher
+  frequency coefficient bands in this particular transform.
+- `frequency_min_hz`: positive, default `synthetic_highpass_hz`, or 0.1 Hz if
+  that filter is absent. `frequency_max_hz`: default `lowpass_hz`. Require
+  `0 < min < max <= Nyquist`.
+- `correlation_start_hz`: default `null`, meaning amplitude residuals at every
+  selected scale. A finite value strictly inside the frequency interval selects
+  correlation instead of amplitude for bands whose geometric center is at or
+  above that frequency. Both groups must contain a selected band.
+
+Each amplitude band contributes `0.5*mean(abs(e)) + 0.5*mean(e**2)` per trace,
+where `e` is the coefficient residual in the same normalized or physical units
+as the time objective. Correlation bands contribute `1-correlation` per trace,
+with penalty 1 when either coefficient vector has standard deviation no larger
+than `1e-8`. Sum over traces, then average over bands **within each group**.
+The total waveform objective is amplitude-group mean plus 0.1 times the
+correlation-group mean (zero if no correlation bands). There is no per-band
+RMS or peak normalization. Thus amplitude-only mode penalizes wrong amplitudes
+at every selected scale; the hybrid mode does not constrain amplitude in its
+correlation bands. Station normalization still follows `normalize_traces`.
+
+The input fitting window is zero-padded to `nfft`, with periodic FFT extension;
+no extra taper is applied. Window-edge effects remain a limitation. Band B0
+contains only Fourier bins 1 and 2, not DC. For B1 and higher, let
+`k=2**(band_index+1)` and `df=fs/nfft`; frequency support is
+`[k*df/3, 4*k*df/3]`. Selection uses overlap with the requested interval,
+not a brick-wall cutoff. At 0.015 s sampling and 5001 fitted samples,
+0.1–1 Hz selects B3–B7, with overlapping supports approximately
+0.0434–0.1736, 0.0868–0.3472, 0.1736–0.6944, 0.3472–1.3889, and
+0.6944–2.7778 Hz. The existing input/forward filters still apply.
+With `correlation_start_hz=0.5`, B3–B5 use amplitude and B6–B7 correlation.
+
+Actual band supports, groups, reduction, normalization and units are recorded
+in `started.json` and `completed.json`. The adapter hooks avoid two problems
+in the standalone legacy wavelet path: DWT-style frequency labels do not map
+to its Fortran-style FFT bands, and its GPU expression counts invalid
+correlation traces twice. Standalone legacy behavior is otherwise unchanged.
+The final best-model objective is independently recomputed using NumPy.
+Compare runs using common physical waveform metrics, not different objectives'
+raw values; retaining prior weights does not guarantee identical prior strength
+relative to a changed waveform objective.
 
 Regularization uses squared neighboring slip differences (zero-padded fault
 edges), squared neighboring rupture-velocity differences, and squared relative
