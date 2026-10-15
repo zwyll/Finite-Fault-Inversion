@@ -1,2 +1,206 @@
 # Finite-Fault-Inversion
-The GPU accelerated finite fault inversion code
+
+Simulated annealing for prescribed finite-fault sources, with CPU and CuPy GPU
+forward calculations. The original entry point is
+`sa_inversion_heatbath_GPU_MPI_v2.py`.
+
+## Reciprocal velocity kernels
+
+`run_reciprocity_inversion.py` adapts the existing annealer to finite-ramp,
+time-step-weighted reciprocal velocity kernels. It reads a JSON case file
+instead of changing the legacy script's embedded case settings. The adapter
+is intended for linear wave propagation. An inversion result does not itself
+validate the propagation model or demonstrate a unique source solution.
+
+The adapter preserves cached per-subfault updates and the existing heat-bath
+annealing proposals. It supplies consistent CPU/GPU convolution, exact
+interval-mean source rates, filtering after convolution, patch-dependent
+moment normalization, and explicit case initialization/regularization.
+The new runner uses independent chains and **does not enable replica exchange**.
+Do not enable the legacy replica-exchange path through this runner.
+
+### Requirements and launch
+
+Python 3, NumPy, and SciPy are required. GPU execution also requires a CuPy
+build compatible with the installed CUDA runtime and GPU. MPI is not required
+for independent chains. The original script's MPI mode still requires mpi4py.
+
+```bash
+OPENBLAS_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=0 python run_reciprocity_inversion.py \
+  --config /path/to/case.json --output /path/to/new-chain-0 --chain-id 0
+```
+
+`--config` and `--output` are required. `--chain-id` defaults to `0`; it changes
+the random seed and initialization. GPU execution is the default and requires
+a working device. Use `--cpu` explicitly for CPU execution. The output
+directory must not exist; the runner refuses to replace completed results.
+Use different output directories and GPU assignments for concurrent chains.
+All input paths in the JSON file resolve relative to the JSON file's directory.
+
+### Kernel and source conventions
+
+The matrix must be a float NumPy `.npy` array of shape
+`(n_stations * n_components * n_points, 2 * n_patches)`. Rows are ordered by
+station, then component, then time; time varies fastest. Columns are interleaved:
+`2*p` is rake-zero strike slip; `2*p+1` is rake-90-degree dip slip. Rake mixtures
+use `cos(rake)` and `sin(rake)` with angles in degrees.
+
+The response is for a cumulative-slip ramp lasting exactly one output sample.
+The matrix must already include that sample interval, the source-patch rigidity
+and area, and division by reciprocal-force amplitude. It multiplies
+**interval-mean slip rates in m/s**, not cumulative slip or unweighted slip
+increments. Do not multiply by the time step a second time.
+
+For slip `S`, rise durations `T1,T2`, and onset `tr`, the adapter integrates the
+asymmetric cosine source analytically over each output interval:
+
+```math
+R_k = \frac{S}{\Delta t}
+\left[C((k+1)\Delta t-t_r)-C(k\Delta t-t_r)\right].
+```
+
+Here `C` is a unit cumulative history. This conserves slip and preserves
+fractional-sample rupture onsets. Linear FFT convolution is zero-padded to at
+least `2*n_points-1`; there is no circular shift or wraparound. The parameters
+optimized per patch are slip, rake, T1, T2, and rupture velocity. Onset is the
+specified hypocentral distance divided by rupture velocity. A zero-distance
+patch has onset zero; it does not have an independently adjustable delay.
+
+The adapter applies zero-phase Butterworth filtering **after** convolution.
+Filtering each subfault contribution after convolution and then summing is
+equivalent, by linearity, to filtering the complete prediction. Prefiltering
+finite kernel records has different endpoint behavior and is not used.
+
+Observed velocities are supplied already processed. They must have compatible
+SI units, time zero, sampling, station/component order and bandwidth. No station
+lag, gain, polarity, baseline, or observation filter is fitted by this runner.
+`synthetic_highpass_hz` may reproduce a high-pass already present in the
+observations; it does not silently high-pass the observations again. Set it to
+JSON `null` when no synthetic high-pass is appropriate.
+
+### Case JSON
+
+This illustrates the validated Izmir layout. Scientific priors and bounds are
+explicit case choices, not general defaults. Kernel and observed data files
+are not distributed with this repository.
+
+```json
+{
+  "schema": 1,
+  "kernel_matrix": "kernels/velocity_ENU_interval_rate_dt.npy",
+  "kernel_metadata": "reference/kernel-metadata.json",
+  "observations": "inputs/observed_velocity_ENU_1hz.npy",
+  "valid_mask": "inputs/observed_valid.npy",
+  "initial_model": "inputs/initial_parameters.npy",
+  "distances": "inputs/distances_m.npy",
+  "mu_area": "inputs/mu_area.npy",
+  "geometry": "inputs/fault_geometry.npy",
+  "n_patches": 160,
+  "n_stations": 6,
+  "n_components": 3,
+  "n_points": 6667,
+  "dt_s": 0.015,
+  "fit_end_s": 75.0,
+  "grid_nx": 16,
+  "grid_ny": 10,
+  "strike_deg": 93.0,
+  "dip_deg": 53.0,
+  "station_order": ["TK3513", "TK3514", "TK3518", "TK3520", "TK3522", "TK3526"],
+  "component_order": ["E", "N", "U"],
+  "source_ramp_s": 0.015,
+  "dt_in_kernel": true,
+  "synthetic_highpass_hz": 0.1,
+  "synthetic_highpass_order": 2,
+  "lowpass_hz": 1.0,
+  "lowpass_order": 4,
+  "bounds": {
+    "slip_m": [0.0, 8.0],
+    "rake_deg": [-180.0, 180.0],
+    "t1_s": [0.1, 5.0],
+    "t2_s": [0.1, 5.0],
+    "rupture_velocity_kmps": [1.25, 3.75]
+  },
+  "regularization": {
+    "slip_weight": 0.05,
+    "rupture_weight": 0.05,
+    "moment_weight": 0.1,
+    "moment_target_nm": 3.6722493048e19,
+    "slip_scale_m": 2.0,
+    "rupture_velocity_scale_mps": 1000.0
+  },
+  "annealing": {
+    "outer": 120,
+    "inner": 1600,
+    "cooling": 0.95,
+    "warmup": 120,
+    "checkpoint_every": 5,
+    "seed": 20261015
+  }
+}
+```
+
+All fields shown are required except `schema` (currently informational) and
+`synthetic_highpass_hz` (omission also disables the high-pass). Frequencies are
+in Hz and must be between zero and Nyquist; orders are positive integers. Rise
+duration bounds must be positive; slip and rupture velocity must be nonnegative
+and positive, respectively. The current source-ramp adapter requires
+`source_ramp_s == dt_s` and `dt_in_kernel == true`. The regular fault grid must
+contain exactly `n_patches` entries, with along-strike position varying fastest.
+The currently supported initialization and component normalization assume
+three components per station and one planar fault with common strike/dip.
+
+Input arrays:
+
+- Observations: `(n_stations*3, n_points)`, velocity in m/s. Valid mask: same
+  shape, boolean. Every sample from zero through `fit_end_s` must be valid;
+  missing tails outside this window may be zero-filled but are not fitted.
+- Initial parameters: length `5*n_patches`. First `4*n_patches` entries are
+  interleaved slip [m], rake [degrees], T1 [s], T2 [s]; the final `n_patches`
+  entries are rupture velocities [m/s]. The initialization is clipped to bounds.
+- Distances: length `n_patches`, metres from the specified hypocenter.
+- `mu_area`: length `n_patches`, shear modulus [Pa] times patch area [m²].
+  Moment is `sum(mu_area * slip)`, in N·m, rather than one universal rigidity.
+- Geometry: `(n_patches,3)`, longitude [degrees], latitude [degrees], depth [km].
+- Kernel metadata JSON: must provide `station_order`, `trace_order_export`,
+  and `output_dt_s` matching the configuration. Keep the full provenance and
+  checksum manifest from kernel assembly alongside it.
+
+The fitting window includes the sample at `fit_end_s`, starting at zero.
+Normalization uses the largest component RMS at each station, evaluated only
+within this window, and applies the same factor to all three components. This
+retains vertical/horizontal amplitude ratios. The waveform objective sums
+equal-weight L1 and squared L2 terms and a 0.1-weight correlation term, after
+that station normalization. No wavelet or spectral-group objective is enabled.
+
+Regularization uses squared neighboring slip differences (zero-padded fault
+edges), squared neighboring rupture-velocity differences, and squared relative
+deviation from the specified scalar moment. Slip and velocity terms use fixed
+physical scales shared by all chains. The displayed example weights are
+preliminary choices, not a resolution or uncertainty study.
+
+Chain 0 starts from the supplied initial model. Chain 1 perturbs it. Chains 2
+and higher start near uniform slip at the target moment with rakes around
+−90 degrees, rise durations 0.8–2.5 s and rupture velocities 1.5–3 km/s, before
+clipping to configured bounds. These alternative starts are designed for the
+Izmir normal-fault case; adapt this initialization for other mechanisms.
+The base seed plus chain ID makes each run reproducible.
+
+### Outputs and validation
+
+Each new output directory receives `started.json` (configuration, seed,
+software hashes, device and job identity), periodic `model_ckpt_*.txt`, the
+legacy final `model.txt`, `best_parameters.npy`, `history.npy`, and
+`best_velocity_ENU.npy`. The final velocity is recomputed from the saved best
+parameters. `completed.json` is written only after that waveform is finite and
+its CPU objective agrees with the annealer's stored best objective. It records
+waveform/regularization contributions, scalar moment and elapsed time. A
+checkpoint is a saved model, not a complete resumable random-generator/cache
+state. A run that reaches its iteration budget is not automatically converged.
+
+Before a new dataset, verify source integration, units, axes, ordering, source
+normalization, filtering, and CPU/GPU forward agreement against a known direct
+simulation. The Izmir local validation reconstructs a complete 160-patch direct
+Hercules source with a maximum velocity relative L2 error of about 0.028% at
+1 Hz. That is a forward consistency test, not validation of an inverted source
+against independent observations. Investigation data, local validation helpers
+and Horizon submission scripts remain outside this public source repository.

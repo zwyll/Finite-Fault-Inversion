@@ -1520,7 +1520,7 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
         for comp_idx in range(N_COMPONENTS):
             trace_idx = station_idx * N_COMPONENTS + comp_idx
             s = trace_idx * N_POINTS
-            e = (trace_idx + 1) * N_POINTS
+            e = s + N_POINTS_USED
             val = float(np.sqrt(np.mean(d_obs_f[s:e]**2)))
             component_rms.append(val if val > 1e-10 else 1.0)
 
@@ -1543,6 +1543,8 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
             Gss_f_list_gpu, Gds_f_list_gpu = precompute_g_ffts_gpu(G_matrix_gpu, cp)
             print("[GPU] Precomputed G FFTs for all subfaults")
         except Exception as _e:
+            if globals().get("REQUIRE_GPU", False):
+                raise RuntimeError("Required GPU FFT precompute failed") from _e
             print(f"WARNING: GPU FFT precompute failed, disabling GPU forward: {_e}")
             gpu_enabled = False
             Gss_f_list_gpu = Gds_f_list_gpu = None
