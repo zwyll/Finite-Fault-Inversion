@@ -101,6 +101,8 @@ are not distributed with this repository.
   "n_points": 6667,
   "dt_s": 0.015,
   "fit_end_s": 75.0,
+  "normalize_traces": true,
+  "unnormalized_velocity_unit": "m/s",
   "grid_nx": 16,
   "grid_ny": 10,
   "strike_deg": 93.0,
@@ -139,7 +141,9 @@ are not distributed with this repository.
 }
 ```
 
-All fields shown are required except `schema` (currently informational) and
+All fields shown are required except `schema` (currently informational),
+`normalize_traces` (default `true`), `unnormalized_velocity_unit` (default
+`"m/s"`), and
 `synthetic_highpass_hz` (omission also disables the high-pass). Frequencies are
 in Hz and must be between zero and Nyquist; orders are positive integers. Rise
 duration bounds must be positive; slip and rupture velocity must be nonnegative
@@ -166,11 +170,34 @@ Input arrays:
   checksum manifest from kernel assembly alongside it.
 
 The fitting window includes the sample at `fit_end_s`, starting at zero.
-Normalization uses the largest component RMS at each station, evaluated only
-within this window, and applies the same factor to all three components. This
-retains vertical/horizontal amplitude ratios. The waveform objective sums
-equal-weight L1 and squared L2 terms and a 0.1-weight correlation term, after
-that station normalization. No wavelet or spectral-group objective is enabled.
+`normalize_traces` must be a JSON boolean. Its default `true` uses the largest
+component RMS at each station, evaluated only within this window, and applies
+the same factor to all three components. This retains vertical/horizontal
+amplitude ratios within each station while changing relative station weights.
+`false` disables all data-dependent station/component normalization: stronger
+absolute motions carry more weight in the amplitude residual terms.
+
+With normalization off, `unnormalized_velocity_unit` selects `"m/s"` (default)
+or `"cm/s"` for evaluating amplitude residuals. It is a fixed unit conversion,
+identical for every station, not RMS or peak normalization. The `"cm/s"` option
+requires `normalize_traces=false`; combining it with normalization is rejected.
+All input/kernel/forward/saved waveform arrays remain in SI units (m/s).
+
+For each trace, the waveform objective is `0.5*mean(abs(e)) +
+0.5*mean(e**2) + 0.1*(1-correlation)`, summed over all traces. Here `e` is
+the residual divided by the station RMS when normalization is on, or the
+physical residual expressed in the selected velocity unit when it is off.
+On SI arrays the L1/L2 coefficients are 0.5/0.5 for unnormalized m/s and
+50/5000 for unnormalized cm/s. CPU, GPU, temperature calibration and final
+saved-objective verification use the same settings. Correlation is unweighted
+by amplitude and is unchanged by this common unit conversion.
+
+Units matter when combining L1, squared L2, correlation and source priors:
+turning off normalization in m/s without checking the term magnitudes can
+make the amplitude terms negligible. Choose and document the velocity unit
+and prior weights together. Objectives with different normalization/units
+are not directly comparable; compare predictions using common physical
+waveform metrics. No wavelet or spectral-group objective is enabled.
 
 Regularization uses squared neighboring slip differences (zero-padded fault
 edges), squared neighboring rupture-velocity differences, and squared relative
@@ -188,7 +215,7 @@ The base seed plus chain ID makes each run reproducible.
 ### Outputs and validation
 
 Each new output directory receives `started.json` (configuration, seed,
-software hashes, device and job identity), periodic `model_ckpt_*.txt`, the
+software hashes, device, job identity and objective settings), periodic `model_ckpt_*.txt`, the
 legacy final `model.txt`, `best_parameters.npy`, `history.npy`, and
 `best_velocity_ENU.npy`. The final velocity is recomputed from the saved best
 parameters. `completed.json` is written only after that waveform is finite and

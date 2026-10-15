@@ -87,11 +87,20 @@ def configure_annealer(module,config,root,chain_id=0):
     if module.GRID_NX*module.GRID_NY!=n:raise ValueError('Fault grid size mismatch')
     module.FS=1/dt;module.NYQUIST=.5/dt
     # Filtering is supplied by the forward hooks. Observations are already processed.
-    module.USE_FILTER=False;module.NORMALIZE_TRACES=True
+    normalize=config.get('normalize_traces',True)
+    if not isinstance(normalize,bool):raise ValueError('normalize_traces must be a JSON boolean')
+    unit=config.get('unnormalized_velocity_unit','m/s')
+    if unit not in ('m/s','cm/s'):raise ValueError('unnormalized_velocity_unit must be m/s or cm/s')
+    if normalize and unit!='m/s':raise ValueError('unnormalized_velocity_unit applies only with normalize_traces=false')
+    module.USE_FILTER=False;module.NORMALIZE_TRACES=normalize
     module.PRECOMPUTE_G_FFT=True;module.FFT_COMPLEX64=True
     module.USE_WAVELET_MISFIT=False;module.USE_SPECTRAL_GROUP_MISFIT=False
     module.USE_L1L2_CORR_TIME_MISFIT=True;module.USE_ENVELOPE_CORRELATION_TIME=False
-    module.WAVELET_L1_WEIGHT=.5;module.WAVELET_L2_WEIGHT=.5
+    # Arrays and saved waveforms remain SI. Convert the residual's physical
+    # unit through the L1/L2 coefficients, identically on CPU and GPU. This is
+    # one fixed conversion for every trace, not data-dependent normalization.
+    unit_mps=1. if normalize or unit=='m/s' else .01
+    module.WAVELET_L1_WEIGHT=.5/unit_mps;module.WAVELET_L2_WEIGHT=.5/(unit_mps*unit_mps)
     module.WAVELET_LOW_GROUP_WEIGHT=1.;module.WAVELET_HIGH_GROUP_WEIGHT=.1
     module.USE_REPLICA_EXCHANGE=False
     for key,target in [('slip_m','SLIP_BOUNDS'),('rake_deg','RAKE_BOUNDS'),('t1_s','T1_BOUNDS'),('t2_s','T2_BOUNDS')]:
