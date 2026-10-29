@@ -14,10 +14,13 @@ Inputs (same directory):
 - Velocity_Record_Ruisui2013_GF.txt
 - subfault_distances.txt (skiprows=2)
 - fault_model.txt (optional, for saving strike/dip)
+- static_gnss_offsets.txt + static_gnss_green_functions.npy (only when USE_STATIC_GNSS=True;
+  format in load_static_gnss)
 
 Outputs:
 - final_model_sa_rank{N}.txt (one per MPI rank)
 - final_model_sa_best.txt (globally best model, from rank 0)
+- *_static_gnss_fit.txt (observed vs predicted offsets, when USE_STATIC_GNSS=True)
 
 MPI Usage:
     mpirun -np 8 python sa_inversion_heatbath_GPU_MPI.py
@@ -52,6 +55,8 @@ GREEN_FUNCTIONS_FILE = "green_functions_matrix_1hz.npy"          # shape: (n_tra
 OBSERVED_VELOCITY_FILE = "Velocity_Record_Hualien2018_GF_90sec_inverse.txt" # shape: (n_traces*N_POINTS,)
 SUBFAULT_DISTANCES_FILE = "subfault_distances.txt"           # skiprows=2
 FAULT_GEOMETRY_FILE = "fault_model.txt"                      # optional, strike/dip + geometry
+STATIC_GNSS_DATA_FILE = "static_gnss_offsets.txt"            # used when USE_STATIC_GNSS=True
+STATIC_GNSS_GF_FILE = "static_gnss_green_functions.npy"      # shape: (3*n_gnss_stations, 2*N_SUBFAULTS)
 
 # -----------------
 # Configuration
@@ -102,6 +107,16 @@ RIGIDITY_PA = 3.0e10           # shear modulus (Pa)
 SUBFAULT_LENGTH_KM = 2      # if provided, used to compute subfault area for moment constraint
 SUBFAULT_WIDTH_KM = 2
 LAMBDA_MOMENT = 1e-1
+
+# -----------------
+# Static GNSS (coseismic offsets), inverted jointly with the waveforms
+# -----------------
+# Constrains final slip and moment independently of rupture timing: only slip and rake
+# change the static prediction, T1/T2/rupture velocity do not.
+USE_STATIC_GNSS = False
+STATIC_GNSS_WEIGHT = 10.0          # Static term of the zero-slip model (waveform term at zero slip is ~11 for the Hualien data)
+STATIC_GNSS_USE_VERTICAL = True    # Set False to drop vertical offsets (usually 2-3x noisier)
+STATIC_GNSS_MIN_SIGMA = 1e-3       # Floor on 1-sigma offset uncertainties (m)
 
 # -----------------------------
 # Wavelet (MYW) misfit settings
@@ -1349,7 +1364,7 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
                                   step_slip=0.10, step_rake=10.0,
                                   step_t1=0.20, step_t2=0.20, step_rup_vel=0.10,
                                   target_uphill_accept=0.25,
-                                  Gss_f_list=None, Gds_f_list=None):
+                                  Gss_f_list=None, Gds_f_list=None, static_gnss=None):
     """Estimate a good T0 by sampling positive ΔE from random single-parameter proposals.
     We set T0 so that the uphill acceptance probability at ΔE_median equals target_uphill_accept.
     For Metropolis:   p = exp(-ΔE/T)         => T = ΔE / (-ln p)
@@ -1362,6 +1377,7 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
     d_syn_curr = d_syn.copy()
     f_base = f_curr
     contribs_local = list(contribs)
+    d_static_curr = static_gnss_forward(x, static_gnss) if static_gnss is not None else None
 
     for _ in range(int(max(1, warmup_moves))):
         sf = rng.integers(0, N_SUBFAULTS)
@@ -1402,6 +1418,11 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
         d_syn_prop = d_syn_curr + delta
         d_syn_prop_f = apply_filter_if_needed(d_syn_prop)
         f_prop_wave = compute_waveform_misfit(d_obs_f, d_syn_prop_f, trace_rms)
+        if static_gnss is not None:
+            d_static_prop = d_static_curr + static_gnss_delta(sf, x[base+0], x[base+1], params_k[0], params_k[1], static_gnss)
+            f_prop_static = compute_static_gnss_misfit(d_static_prop, static_gnss)
+        else:
+            f_prop_static = 0.0
         if REGULARIZE:
             x_prop = x.copy()
             x_prop[base+0] = params_k[0]
@@ -1410,9 +1431,9 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
             x_prop[base+3] = params_k[3]
             x_prop[4*N_SUBFAULTS + sf] = params_k[4]  # store velocity
             reg_prop = compute_regularization_terms(x_prop)
-            f_prop = f_prop_wave + reg_prop['total']
+            f_prop = f_prop_wave + f_prop_static + reg_prop['total']
         else:
-            f_prop = f_prop_wave
+            f_prop = f_prop_wave + f_prop_static
         dE = f_prop - f_base
         if dE > 0:
             pos_dEs.append(dE)
@@ -1437,9 +1458,10 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
     return T0
 
 
-def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip=0.0):
+def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip=0.0, static_gnss=None):
     """
     Run Simulated Annealing with optional Replica Exchange Parallel Tempering.
+    static_gnss: optional StaticGNSS; its misfit is added to the waveform misfit.
 
     When USE_REPLICA_EXCHANGE=True:
     - Each MPI rank runs at a different temperature
@@ -1636,7 +1658,15 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
     else:
         f_wave = compute_waveform_misfit(d_obs_f, d_syn_f, trace_rms)
     reg = compute_regularization_terms(x)
-    f_curr = f_wave + reg['total']
+    # Static GNSS prediction is tracked incrementally like d_syn
+    d_static = None
+    f_static = 0.0
+    if static_gnss is not None:
+        d_static = static_gnss_forward(x, static_gnss)
+        f_static = compute_static_gnss_misfit(d_static, static_gnss)
+        print(f"Static GNSS: {len(static_gnss.d_obs)} offsets, weight={STATIC_GNSS_WEIGHT} | "
+              f"initial static={f_static:.6e} wave={f_wave:.6e}")
+    f_curr = f_wave + f_static + reg['total']
 
     x_best = x.copy()
     f_best = f_curr
@@ -1668,7 +1698,8 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                 step_slip=step_slip, step_rake=step_rake,
                 step_t1=step_t1, step_t2=step_t2, step_rup_vel=step_rup_vel,
                 target_uphill_accept=TARGET_UPHILL_ACCEPT,
-                Gss_f_list=Gss_f_list, Gds_f_list=Gds_f_list
+                Gss_f_list=Gss_f_list, Gds_f_list=Gds_f_list,
+                static_gnss=static_gnss
             )
             print(f"Using calibrated T0={T_cal:.3e} (was {T0:.3e})")
         else:
@@ -1859,6 +1890,13 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                 d_syn_prop = d_syn + delta
                 d_syn_prop_f = apply_filter_if_needed(d_syn_prop)
                 f_prop_wave = compute_waveform_misfit(d_obs_f, d_syn_prop_f, trace_rms)
+            # Static GNSS: only slip (which=0) and rake (which=1) change the static prediction
+            if static_gnss is not None and which <= 1:
+                d_static_prop = d_static + static_gnss_delta(sf, x[base+0], x[base+1], params_k[0], params_k[1], static_gnss)
+                f_prop_static = compute_static_gnss_misfit(d_static_prop, static_gnss)
+            else:
+                d_static_prop = d_static
+                f_prop_static = f_static
             # Regularization on proposed x (apply params_k into a shallow copy)
             if REGULARIZE:
                 x_prop = x.copy()
@@ -1868,9 +1906,9 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                 x_prop[base+3] = params_k[3]
                 x_prop[4*N_SUBFAULTS + sf] = params_k[4]
                 reg_prop = compute_regularization_terms(x_prop)
-                f_prop = f_prop_wave + reg_prop['total']
+                f_prop = f_prop_wave + f_prop_static + reg_prop['total']
             else:
-                f_prop = f_prop_wave
+                f_prop = f_prop_wave + f_prop_static
             dE = f_prop - f_curr
 
             # Acceptance
@@ -1905,6 +1943,8 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                     contribs[sf] = contrib_new
                     d_syn = d_syn_prop
                     d_syn_f = d_syn_prop_f
+                d_static = d_static_prop
+                f_static = f_prop_static
                 # Update current reg if enabled
                 if REGULARIZE:
                     reg = reg_prop
@@ -1952,6 +1992,9 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                 low_c = det.get('low_sum', 0.0) * det.get('W_low', 0.0)
                 high_c = det.get('high_sum', 0.0) * det.get('W_high', 0.0)
                 band_str = f"low={low_c:.3e} high={high_c:.3e}"
+            if static_gnss is not None:
+                vr = static_gnss_variance_reduction(d_static, static_gnss)
+                band_str += f" | static={f_static:.3e} (VR={100.0 * vr:.1f}%)"
 
             if REGULARIZE:
                 reg_now = compute_regularization_terms(x)
@@ -2094,8 +2137,10 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                         # Recompute all contributions for new state
                         contribs_gpu = []
                         for k in range(N_SUBFAULTS):
+                            # Convert stored rupture velocity to rupture time, as everywhere else
+                            t_k = float(subfault_distances[k]) / max(x[4*N_SUBFAULTS + k], 1e-6)
                             params_k = (
-                                x[4*k + 0], x[4*k + 1], x[4*k + 2], x[4*k + 3], x[4*N_SUBFAULTS + k]
+                                x[4*k + 0], x[4*k + 1], x[4*k + 2], x[4*k + 3], t_k
                             )
                             ck = subfault_forward_contrib_from_fft_gpu(params_k, Gss_f_list_gpu[k], Gds_f_list_gpu[k], cp)
                             contribs_gpu.append(ck)
@@ -2103,6 +2148,9 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                     else:
                         contribs = compute_per_subfault_contribs(x, G_matrix, Gss_f_list, Gds_f_list, subfault_distances)
                         d_syn = np.sum(contribs, axis=0)
+                    if static_gnss is not None:
+                        d_static = static_gnss_forward(x, static_gnss)
+                        f_static = compute_static_gnss_misfit(d_static, static_gnss)
 
             # Barrier to ensure all ranks finish exchanges before proceeding
             comm.Barrier()
@@ -2148,6 +2196,8 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
             fname_final = f"{CHECKPOINT_BASENAME}.txt"
             save_model_to_file(x_best, fault_geom, strike, dip, fname_final, subfault_distances)
             print(f"Saved final best model to {fname_final}")
+            if static_gnss is not None:
+                save_static_gnss_fit(x_best, static_gnss, f"{CHECKPOINT_BASENAME}_static_gnss_fit.txt")
     except Exception as _e:
         print(f"WARNING: failed to save final model: {_e}")
 
@@ -2169,6 +2219,8 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                 fname_global = f"{CHECKPOINT_BASENAME}_best.txt"
                 save_model_to_file(x_global_best, fault_geom, strike, dip, fname_global, subfault_distances)
                 print(f"Saved global best model to {fname_global}")
+                if static_gnss is not None:
+                    save_static_gnss_fit(x_global_best, static_gnss, f"{CHECKPOINT_BASENAME}_best_static_gnss_fit.txt")
             except Exception as _e:
                 print(f"WARNING: failed to save global best model: {_e}")
 
@@ -2416,6 +2468,124 @@ def compute_regularization_terms(x):
 
 
 # -------------
+# Static GNSS helpers
+# -------------
+
+@dataclass
+class StaticGNSS:
+    names: list          # station name per observation row
+    comps: list          # 'E' | 'N' | 'U' per observation row
+    lons: np.ndarray     # (n_obs,) station longitude per row (bookkeeping only)
+    lats: np.ndarray     # (n_obs,) station latitude per row (bookkeeping only)
+    d_obs: np.ndarray    # (n_obs,) observed offsets (m)
+    sigma: np.ndarray    # (n_obs,) 1-sigma uncertainties (m)
+    G_ss: np.ndarray     # (n_obs, N_SUBFAULTS) offsets for 1 m of strike-slip (rake 0)
+    G_ds: np.ndarray     # (n_obs, N_SUBFAULTS) offsets for 1 m of dip-slip (rake 90)
+    w: np.ndarray        # (n_obs,) 1/sigma^2
+    norm: float          # sum(w * d_obs^2), the weighted misfit of the zero-slip model
+
+
+def load_static_gnss(data_file, gf_file):
+    """Load coseismic GNSS offsets and their static Green's functions.
+
+    data_file: whitespace text, '#' comments, one station per line:
+        name  lon  lat  dE  dN  dU  sE  sN  sU      (offsets and 1-sigma in m)
+    gf_file: .npy of shape (3*n_stations, 2*N_SUBFAULTS). Rows follow the station order of
+        data_file with components [E, N, U]; columns follow the waveform G (2k = strike-slip,
+        2k+1 = dip-slip for subfault k), for 1 m of slip. Compute them with the same 1D
+        velocity model and subfault geometry as the waveform Green's functions.
+    """
+    names, coords, offsets, sigmas = [], [], [], []
+    with open(data_file, 'r') as f:
+        for line in f:
+            line = line.split('#', 1)[0].strip()
+            if not line:
+                continue
+            cols = line.split()
+            if len(cols) != 9:
+                raise ValueError(f"{data_file}: expected 9 columns (name lon lat dE dN dU sE sN sU), got: {line}")
+            names.append(cols[0])
+            coords.append([float(v) for v in cols[1:3]])
+            offsets.append([float(v) for v in cols[3:6]])
+            sigmas.append([float(v) for v in cols[6:9]])
+    n_sta = len(names)
+    if n_sta == 0:
+        raise ValueError(f"{data_file}: no stations found")
+    G = np.load(gf_file)
+    if G.shape != (3 * n_sta, 2 * N_SUBFAULTS):
+        raise ValueError(f"{gf_file}: shape {G.shape}, expected {(3 * n_sta, 2 * N_SUBFAULTS)} for {n_sta} stations")
+
+    keep = np.ones(3 * n_sta, dtype=bool)
+    if not STATIC_GNSS_USE_VERTICAL:
+        keep[2::3] = False
+    coords = np.repeat(np.asarray(coords, dtype=np.float64), 3, axis=0)[keep]
+    d_obs = np.asarray(offsets, dtype=np.float64).reshape(-1)[keep]
+    sigma = np.maximum(np.asarray(sigmas, dtype=np.float64).reshape(-1)[keep], STATIC_GNSS_MIN_SIGMA)
+    w = 1.0 / (sigma * sigma)
+    norm = float(np.sum(w * d_obs * d_obs))
+    if norm <= 0.0:
+        raise ValueError(f"{data_file}: all offsets are zero")
+    rows = np.flatnonzero(keep)
+    return StaticGNSS(
+        names=[names[i // 3] for i in rows],
+        comps=['ENU'[i % 3] for i in rows],
+        lons=coords[:, 0],
+        lats=coords[:, 1],
+        d_obs=d_obs,
+        sigma=sigma,
+        G_ss=np.ascontiguousarray(G[keep, 0::2], dtype=np.float64),
+        G_ds=np.ascontiguousarray(G[keep, 1::2], dtype=np.float64),
+        w=w,
+        norm=norm,
+    )
+
+
+def static_gnss_forward(x, sg):
+    """Predicted offsets (n_obs,) for parameter vector x, with the same rake mixing as the waveforms."""
+    slips = x[0:4 * N_SUBFAULTS:4]
+    rakes = np.deg2rad(x[1:4 * N_SUBFAULTS:4])
+    return sg.G_ss @ (slips * np.cos(rakes)) + sg.G_ds @ (slips * np.sin(rakes))
+
+
+def static_gnss_delta(sf, slip_old, rake_old, slip_new, rake_new, sg):
+    """Change in predicted offsets when subfault sf goes from (slip_old, rake_old) to (slip_new, rake_new)."""
+    r_old = math.radians(rake_old)
+    r_new = math.radians(rake_new)
+    d_ss = slip_new * math.cos(r_new) - slip_old * math.cos(r_old)
+    d_ds = slip_new * math.sin(r_new) - slip_old * math.sin(r_old)
+    return d_ss * sg.G_ss[:, sf] + d_ds * sg.G_ds[:, sf]
+
+
+def static_gnss_variance_reduction(d_syn_static, sg):
+    """Weighted variance reduction 1 - sum(w r^2)/sum(w d^2); 1 = perfect fit, 0 = zero-slip model."""
+    r = sg.d_obs - d_syn_static
+    return 1.0 - float(np.sum(sg.w * r * r)) / sg.norm
+
+
+def compute_static_gnss_misfit(d_syn_static, sg):
+    """Static misfit, scaled so the zero-slip model scores STATIC_GNSS_WEIGHT."""
+    return STATIC_GNSS_WEIGHT * (1.0 - static_gnss_variance_reduction(d_syn_static, sg))
+
+
+def save_static_gnss_fit(x, sg, output_filename):
+    try:
+        d_syn = static_gnss_forward(x, sg)
+        vr = static_gnss_variance_reduction(d_syn, sg)
+        with open(output_filename, 'w') as f:
+            f.write("# Static GNSS fit (offsets in m)\n")
+            f.write(f"# weighted variance reduction: {100.0 * vr:.2f}%\n")
+            f.write("#  station comp        lon       lat          obs          syn        sigma\n")
+            for i in range(len(sg.d_obs)):
+                f.write(
+                    f"{sg.names[i]:>10s} {sg.comps[i]:>4s} {sg.lons[i]:10.5f} {sg.lats[i]:9.5f} "
+                    f"{sg.d_obs[i]:12.5f} {d_syn[i]:12.5f} {sg.sigma[i]:12.5f}\n"
+                )
+        print(f"Saved {output_filename}")
+    except Exception as e:
+        print(f"Failed to save static GNSS fit {output_filename}: {e}")
+
+
+# -------------
 # Main
 # -------------
 
@@ -2448,6 +2618,14 @@ def main():
     subfault_distances = np.loadtxt(SUBFAULT_DISTANCES_FILE, skiprows=2)
     if subfault_distances.ndim > 1:
         subfault_distances = subfault_distances.flatten()
+    static_gnss = None
+    if USE_STATIC_GNSS:
+        if rank == 0:
+            print("Loading static GNSS offsets and Green's functions...")
+        static_gnss = load_static_gnss(STATIC_GNSS_DATA_FILE, STATIC_GNSS_GF_FILE)
+        if rank == 0:
+            print(f"  {len(set(static_gnss.names))} stations, {len(static_gnss.d_obs)} offsets "
+                  f"(vertical {'used' if STATIC_GNSS_USE_VERTICAL else 'dropped'})")
 
     # Pre-filter Green's functions and observed data if USE_FILTER=True
     # This enables GPU acceleration with filtered waveforms
@@ -2486,7 +2664,8 @@ def main():
             print(f"WARNING: could not load {FAULT_GEOMETRY_FILE}: {e}")
 
     # Run SA (replica exchange if enabled, standard otherwise)
-    result = run_sa(G_matrix, d_obs, subfault_distances, fault_geom=fault_geom, strike=strike, dip=dip)
+    result = run_sa(G_matrix, d_obs, subfault_distances, fault_geom=fault_geom, strike=strike, dip=dip,
+                    static_gnss=static_gnss)
 
     if rank == 0:
         print("\n--- SA Complete ---")
