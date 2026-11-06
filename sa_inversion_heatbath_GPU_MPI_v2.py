@@ -1375,9 +1375,21 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
 
     # Local copies to avoid changing caller state
     d_syn_curr = d_syn.copy()
-    f_base = f_curr
     contribs_local = list(contribs)
     d_static_curr = static_gnss_forward(x, static_gnss) if static_gnss is not None else None
+    # Recompute the base misfit on the same (CPU) code path used for the proposals below.
+    # The caller's f_curr may come from the GPU reduction, which differs from the CPU value
+    # by round-off (~1e-13); with that offset every no-op proposal registers a spurious
+    # positive dE of one ULP and the median collapses to ~1e-14 (observed 2026-11-06,
+    # Hualien run08: T0 = 5e-14 < T_MIN, so the annealing loop never ran).
+    f_base_wave = compute_waveform_misfit(d_obs_f, apply_filter_if_needed(d_syn_curr), trace_rms)
+    f_base_static = compute_static_gnss_misfit(d_static_curr, static_gnss) if static_gnss is not None else 0.0
+    f_base_reg = compute_regularization_terms(x)['total'] if REGULARIZE else 0.0
+    f_base = f_base_wave + f_base_static + f_base_reg
+    if abs(f_base - f_curr) > 1e-6 * max(1.0, abs(f_curr)):
+        print(f"[T0 calibrate] WARNING: CPU base misfit {f_base:.6e} differs from caller's {f_curr:.6e}")
+    # Ignore round-off level differences (no-op proposals, e.g. rake/timing changes at zero slip).
+    dE_tol = 1e-9 * max(1.0, abs(f_base))
 
     for _ in range(int(max(1, warmup_moves))):
         sf = rng.integers(0, N_SUBFAULTS)
@@ -1435,7 +1447,7 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
         else:
             f_prop = f_prop_wave + f_prop_static
         dE = f_prop - f_base
-        if dE > 0:
+        if dE > dE_tol:
             pos_dEs.append(dE)
 
     if len(pos_dEs) < 5:
@@ -1455,6 +1467,12 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
         denom = math.log((1.0 - p) / p)
         T0 = dE_med / denom if denom > 1e-12 else max(dE_med, 1e-6)
     print(f"[T0 calibrate] Target uphill accept={target_uphill_accept:.2f} => T0≈{T0:.3e}")
+    if T0 <= 10.0 * T_MIN:
+        # The outer loop runs while T > T_MIN; a T0 at or below T_MIN would skip the annealing entirely.
+        T0_floor = 1000.0 * T_MIN
+        print(f"[T0 calibrate] WARNING: calibrated T0={T0:.3e} is within 10x of T_MIN={T_MIN:.1e}; "
+              f"using T0={T0_floor:.3e} instead (check the proposal steps / misfit scale)")
+        T0 = T0_floor
     return T0
 
 
