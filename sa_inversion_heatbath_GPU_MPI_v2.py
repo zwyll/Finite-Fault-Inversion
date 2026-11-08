@@ -161,6 +161,15 @@ SPECTRAL_BAND_SUMMARY = True       # Print a one-shot startup summary of spectra
 USE_L1L2_CORR_TIME_MISFIT = True
 USE_ENVELOPE_CORRELATION_TIME = False     # If True, use envelope-correlation for the time-domain high group
 USE_ENVELOPE_CORRELATION_SPECTRAL = False # If True, use envelope-correlation for spectral high bands
+AMP_MISFIT_WEIGHT = 0.0        # weight of the amplitude term added to the L1L2+corr misfit (0 = off): per station
+                               # (3 components together) [and per band] log(RMS_syn / RMS_obs)^2; counters the L2 bias that
+                               # drives synthetic amplitude to cc x data amplitude when phases do not match
+AMP_MISFIT_BANDS_HZ = []       # [] = full-band station RMS ratio; else band edges [f0, f1, ...] -> spectral energy ratio per band
+AMP_MISFIT_CLIP = 0.1          # RMS ratio clipped to [CLIP, 1/CLIP] (finite penalty for the zero-slip start)
+PATCH_SMEAR_KM = 0.0           # > 0 convolves every patch's slip-rate function with a centroid-preserving boxcar of
+                               # duration PATCH_SMEAR_KM*1000 / v_rup (within-patch rupture propagation). The point-patch kernels
+                               # otherwise radiate the whole patch at one instant; a fine (sub-patch) realisation of the model then loses
+                               # low-frequency amplitude (~25 % at 0.15-0.25 Hz for 7 km patches, Hualien 2024 check). 0 = off.
 
 # SA schedule
 ACCEPTANCE_MODE = 'heatbath'  # 'metropolis' | 'heatbath'
@@ -269,16 +278,29 @@ def get_sinusoidal_stf_freq(S, T1, T2, dt, npts, use_gpu=False, cp=None):
     return base * S
 
 
+_SMEAR_FREQ = {}
+def _apply_patch_smear(stf_freq, v_rup, xp):
+    """Multiply an STF spectrum by sinc(f*T), T = PATCH_SMEAR_KM / v_rup: zero-phase boxcar (keeps the patch centroid)."""
+    if PATCH_SMEAR_KM <= 0.0 or v_rup is None:
+        return stf_freq
+    key = xp.__name__
+    if key not in _SMEAR_FREQ:
+        _SMEAR_FREQ[key] = xp.asarray(np.fft.rfftfreq(N_PAD, DT))
+    T = PATCH_SMEAR_KM * 1000.0 / max(float(v_rup), 1e-6)
+    return stf_freq * xp.sinc(_SMEAR_FREQ[key] * T)
+
+
 def subfault_forward_contrib(k, params_k, G_ss_k, G_ds_k):
     """Return flattened time-domain contribution of subfault k with parameters params_k.
     params_k = (slip, rake_deg, T1, T2, t_rup)
     G_ss_k, G_ds_k: arrays shaped (n_traces, N_POINTS) for this subfault.
     """
-    S, rake_deg, T1, T2, t_rup = params_k
+    S, rake_deg, T1, T2, t_rup = params_k[:5]
+    v_rup = params_k[5] if len(params_k) > 5 else None
     n_traces = N_STATIONS * N_COMPONENTS
     # STF and FFTs
     stf = create_sinusoidal_stf(S, T1, T2, DT, N_POINTS)
-    stf_freq = np.fft.rfft(stf, n=N_PAD)
+    stf_freq = _apply_patch_smear(np.fft.rfft(stf, n=N_PAD), v_rup, np)
     # Convolve each trace via freq-domain multiply
     Gss_f = np.fft.rfft(G_ss_k, n=N_PAD, axis=1)
     Gds_f = np.fft.rfft(G_ds_k, n=N_PAD, axis=1)
@@ -301,10 +323,11 @@ def subfault_forward_contrib_from_fft(params_k, Gss_f_k, Gds_f_k):
     """Compute flattened contribution using precomputed frequency-domain G (per subfault).
     Gss_f_k, Gds_f_k: arrays shaped (n_traces, N_pad_rfft) complex.
     """
-    S, rake_deg, T1, T2, t_rup = params_k
+    S, rake_deg, T1, T2, t_rup = params_k[:5]
+    v_rup = params_k[5] if len(params_k) > 5 else None
     n_traces = N_STATIONS * N_COMPONENTS
     # Cached STF rFFT
-    stf_freq = get_sinusoidal_stf_freq(S, T1, T2, DT, N_POINTS, use_gpu=False)
+    stf_freq = _apply_patch_smear(get_sinusoidal_stf_freq(S, T1, T2, DT, N_POINTS, use_gpu=False), v_rup, np)
     # Convolve via freq-domain multiply
     conv_ss = Gss_f_k * stf_freq
     conv_ds = Gds_f_k * stf_freq
@@ -323,10 +346,11 @@ def subfault_forward_contrib_from_fft(params_k, Gss_f_k, Gds_f_k):
 
 def subfault_forward_contrib_from_fft_gpu(params_k, Gss_f_k, Gds_f_k, cp):
     """GPU version using precomputed frequency-domain G (cupy arrays)."""
-    S, rake_deg, T1, T2, t_rup = params_k
+    S, rake_deg, T1, T2, t_rup = params_k[:5]
+    v_rup = params_k[5] if len(params_k) > 5 else None
     n_traces = N_STATIONS * N_COMPONENTS
     # Cached STF rFFT (GPU)
-    stf_freq = get_sinusoidal_stf_freq(S, T1, T2, DT, N_POINTS, use_gpu=True, cp=cp)
+    stf_freq = _apply_patch_smear(get_sinusoidal_stf_freq(S, T1, T2, DT, N_POINTS, use_gpu=True, cp=cp), v_rup, cp)
     conv_ss = Gss_f_k * stf_freq
     conv_ds = Gds_f_k * stf_freq
     v_ss = cp.fft.irfft(conv_ss, n=N_PAD, axis=1)[:, :N_POINTS]
@@ -422,6 +446,7 @@ def compute_per_subfault_contribs(x, G_matrix, Gss_f_list=None, Gds_f_list=None,
             x[4*k + 2],  # T1
             x[4*k + 3],  # T2
             t_k,  # rupture time derived from velocity
+            v_k,  # rupture velocity (within-patch smear, PATCH_SMEAR_KM)
         )
         if Gss_f_list is not None and Gds_f_list is not None and Gss_f_list[k] is not None:
             contribs[k] = subfault_forward_contrib_from_fft(params_k, Gss_f_list[k], Gds_f_list[k])
@@ -1193,6 +1218,41 @@ def compute_spectral_group_misfit_gpu(obs_flat_gpu, syn_flat_gpu, n_traces, n_po
         }
     return float(total)
 
+_AMP_BAND_MASKS = {}
+
+
+def _amp_band_masks(n_points, xp):
+    key = (n_points, xp.__name__)
+    if key not in _AMP_BAND_MASKS:
+        f = np.fft.rfftfreq(n_points, DT)
+        edges = [float(e) for e in AMP_MISFIT_BANDS_HZ]
+        _AMP_BAND_MASKS[key] = [xp.asarray((f >= lo) & (f < hi)) for lo, hi in zip(edges[:-1], edges[1:])]
+    return _AMP_BAND_MASKS[key]
+
+
+def compute_amp_misfit(obs, syn, n_traces, n_points, xp=np):
+    """Sum over stations [and AMP_MISFIT_BANDS_HZ bands] of log(RMS_syn / RMS_obs)^2 for (n_traces, n_points) arrays
+    (numpy or cupy). A station is N_COMPONENTS consecutive traces; the per-trace normalisation cancels within it."""
+    if AMP_MISFIT_WEIGHT <= 0.0:
+        return 0.0
+    n_sta = n_traces // N_COMPONENTS
+    o = obs.reshape(n_sta, N_COMPONENTS, n_points)
+    s = syn.reshape(n_sta, N_COMPONENTS, n_points)
+    lo_clip, hi_clip = float(AMP_MISFIT_CLIP), 1.0 / float(AMP_MISFIT_CLIP)
+    if not AMP_MISFIT_BANDS_HZ:
+        r = xp.sqrt(xp.sum(s * s, axis=(1, 2)) / xp.maximum(xp.sum(o * o, axis=(1, 2)), 1e-300))
+        lr = xp.log(xp.clip(r, lo_clip, hi_clip))
+        return float(xp.sum(lr * lr))
+    po = xp.abs(xp.fft.rfft(o, axis=-1)) ** 2
+    ps = xp.abs(xp.fft.rfft(s, axis=-1)) ** 2
+    total = 0.0
+    for m in _amp_band_masks(n_points, xp):
+        r = xp.sqrt(xp.sum(ps[..., m], axis=(1, 2)) / xp.maximum(xp.sum(po[..., m], axis=(1, 2)), 1e-300))
+        lr = xp.log(xp.clip(r, lo_clip, hi_clip))
+        total += float(xp.sum(lr * lr))
+    return total
+
+
 def compute_time_combined_misfit_gpu(obs_flat_gpu, syn_flat_gpu, n_traces, n_points,
                                      l1_weight=0.5, l2_weight=0.5,
                                      low_weight=1.0, high_weight=0.01,
@@ -1241,7 +1301,8 @@ def compute_time_combined_misfit_gpu(obs_flat_gpu, syn_flat_gpu, n_traces, n_poi
     high_per_trace = cp.where(valid_mask, 1.0 - corr, 1.0)
     high_sum = cp.sum(high_per_trace)
 
-    total = low_weight * low_sum + high_weight * high_sum
+    amp_sum = compute_amp_misfit(obs, syn, n_traces, n_points, cp)
+    total = low_weight * low_sum + high_weight * high_sum + AMP_MISFIT_WEIGHT * amp_sum
     if return_details:
         return float(total), {
             'low_sum': float(low_sum),
@@ -1250,6 +1311,8 @@ def compute_time_combined_misfit_gpu(obs_flat_gpu, syn_flat_gpu, n_traces, n_poi
             'W_high': high_weight,
             'l1l2_sum': float(low_sum),
             'corr_sum': float(high_sum),
+            'amp_sum': float(amp_sum),
+            'W_amp': AMP_MISFIT_WEIGHT,
         }
     return float(total)
 
@@ -1311,7 +1374,8 @@ def compute_time_combined_misfit(obs_flat, syn_flat, n_traces, n_points,
                 mis = 1.0 - float(corr)
         high_sum += mis
 
-    total = low_weight * low_sum + high_weight * high_sum
+    amp_sum = compute_amp_misfit(obs_flat.reshape(n_traces, n_points), syn_flat.reshape(n_traces, n_points), n_traces, n_points, _np)
+    total = low_weight * low_sum + high_weight * high_sum + AMP_MISFIT_WEIGHT * amp_sum
     if return_details:
         return total, {
             'low_sum': low_sum,
@@ -1320,6 +1384,8 @@ def compute_time_combined_misfit(obs_flat, syn_flat, n_traces, n_points,
             'W_high': high_weight,
             'l1l2_sum': low_sum,
             'corr_sum': high_sum,
+            'amp_sum': amp_sum,
+            'W_amp': AMP_MISFIT_WEIGHT,
         }
     return total
 
@@ -1417,7 +1483,7 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
         # Convert stored velocity to rupture time for forward model
         t_eval = dist / max(params_k[4], 1e-6)
         params_eval = (
-            params_k[0], params_k[1], params_k[2], params_k[3], t_eval
+            params_k[0], params_k[1], params_k[2], params_k[3], t_eval, params_k[4]
         )
         if Gss_f_list is not None and Gds_f_list is not None and Gss_f_list[sf] is not None:
             contrib_new = subfault_forward_contrib_from_fft(params_eval, Gss_f_list[sf], Gds_f_list[sf])
@@ -1603,7 +1669,7 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
             dist_k = float(subfault_distances[k])
             t_k = dist_k / v_k
             params_k = (
-                x[4*k + 0], x[4*k + 1], x[4*k + 2], x[4*k + 3], t_k
+                x[4*k + 0], x[4*k + 1], x[4*k + 2], x[4*k + 3], t_k, x[4*N_SUBFAULTS + k]
             )
             ck = subfault_forward_contrib_from_fft_gpu(params_k, Gss_f_list_gpu[k], Gds_f_list_gpu[k], cp)
             contribs_gpu.append(ck)
@@ -1829,7 +1895,7 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
             dist = float(subfault_distances[sf])
             t_eval = dist / max(params_k[4], 1e-6)
             params_eval = (
-                params_k[0], params_k[1], params_k[2], params_k[3], t_eval
+                params_k[0], params_k[1], params_k[2], params_k[3], t_eval, params_k[4]
             )
 
             # Compute delta contribution for this subfault
@@ -2005,7 +2071,7 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
             if USE_WAVELET_MISFIT or USE_SPECTRAL_GROUP_MISFIT or USE_L1L2_CORR_TIME_MISFIT:
                 l1l2_c = det.get('l1l2_sum', 0.0) * det.get('W_low', 0.0)
                 corr_c = det.get('corr_sum', 0.0) * det.get('W_high', 0.0)
-                band_str = f"L1L2={l1l2_c:.3e} Corr={corr_c:.3e}"
+                band_str = f"L1L2={l1l2_c:.3e} Corr={corr_c:.3e} Amp={det.get('amp_sum', 0.0) * det.get('W_amp', 0.0):.3e}"
             else:
                 low_c = det.get('low_sum', 0.0) * det.get('W_low', 0.0)
                 high_c = det.get('high_sum', 0.0) * det.get('W_high', 0.0)
@@ -2158,7 +2224,7 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                             # Convert stored rupture velocity to rupture time, as everywhere else
                             t_k = float(subfault_distances[k]) / max(x[4*N_SUBFAULTS + k], 1e-6)
                             params_k = (
-                                x[4*k + 0], x[4*k + 1], x[4*k + 2], x[4*k + 3], t_k
+                                x[4*k + 0], x[4*k + 1], x[4*k + 2], x[4*k + 3], t_k, x[4*N_SUBFAULTS + k]
                             )
                             ck = subfault_forward_contrib_from_fft_gpu(params_k, Gss_f_list_gpu[k], Gds_f_list_gpu[k], cp)
                             contribs_gpu.append(ck)
