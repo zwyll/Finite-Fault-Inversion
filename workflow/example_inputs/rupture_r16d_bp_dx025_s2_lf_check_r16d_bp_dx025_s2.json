@@ -1,0 +1,16 @@
+{
+ "tag": "r16d_bp_dx025_s2",
+ "band_hz": [
+  0.05,
+  0.25
+ ],
+ "n_stations": 74,
+ "misfit_zero": 2516.3201980159815,
+ "misfit_coarse": 167.90963745742357,
+ "misfit_fine": 188.78777795005854,
+ "vr_coarse": 0.20415047039352174,
+ "vr_fine": 0.1299551918280456,
+ "fine_vs_coarse_rel_l2": 0.3421197549090946,
+ "fine_vs_coarse_cc": 0.9509125862498004,
+ "fine_over_coarse_rms": 1.0967915545329021
+}

@@ -1,0 +1,23 @@
+{
+ "model": "../runs_v2/run16_smear/d_smear7/d_smear7_model.txt",
+ "seed": 1,
+ "dx_km": 0.5,
+ "n_sources": 31369,
+ "M0_Nm": 1.866600087109142e+20,
+ "Mw": 7.447367521173127,
+ "rise": "HF time weights from hf_stf_observed.npz (floor 0.05) on [coarse T1+T2 interpolated x0.5]",
+ "hf_amp": 1.0,
+ "trup_slip_coef": 0.5,
+ "trup_rand_s": 0.4,
+ "rake_rand_deg": 10.0,
+ "stf_dt": 0.01,
+ "stf": "Liu et al. 2006",
+ "hf_slip_min_m": 0.0,
+ "lowslip_rise_factor": 3.0,
+ "rise_stressdrop": false,
+ "sd_floor": 0.05,
+ "sd_nu": 0.25,
+ "sd_smooth_patches": 1.0,
+ "hf_time_weights": "../backprojection/hf_stf_observed.npz",
+ "hf_time_floor": 0.05
+}

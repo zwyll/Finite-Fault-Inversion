@@ -1,0 +1,500 @@
+# 2 Hz MESH-GENERATION variant (output_mesh 1, mesh_input_mode 0) of the 2 Hz case (2026-11-07) derived from broadband/cases/bb_r16_rs07/inputfiles/parameters.in (1 Hz):
+#   simulation_wave_max_freq_hz 1.0 -> 2.0, simulation_delta_time_sec 0.003 -> 0.0015,
+#   output_stations_print_rate 5 -> 10 (station dt stays 0.015 s), maximum_octant_level 13 -> 14,
+#   cpml_layers kept at 10 (boundary element halves to 234 m, so the PML zone is 2.3 km instead of 4.7 km;
+#   user chose to test this first), mesh_etree_output_file -> ../../shared_2hz/mesh.e (new mesh),
+#   simulation_output_rate 8 -> 16 (4D output is off; kept consistent). Everything else identical.
+# ----------------------------------------------------------------------------
+#
+# parameters.in
+#
+# ----------------------------------------------------------------------------
+monitor_file           = outputfiles/monitor.txt
+#cvmdb_input_file       = ../Etrees/Istanbul_80000_40000_40000_Layered.e
+cvmdb_input_file       = profile
+mesh_etree_output_file = ../../shared_2hz/mesh.e
+4D_output_file         = outputfiles/disp.out
+planes_input_file      = inputfiles/parameters.in
+3D_velocity_model      = yes
+3D_velocity_model_directory = ../../shared/materialfiles
+3D_velocity_model_origin_latitude_deg = 22.5
+3D_velocity_model_origin_longitude_deg = 120.8
+
+include_acoustic = yes
+acoustic_interface_coupling = yes
+print_station_pressures = no
+reconstruct_acoustic_plane_displacements = yes
+acoustic_mesh_refinement_factor = 1.0
+#acoustic_formulation = velocity_potential
+#acoustic_interface_projection = face_mass
+#acoustic_interface_max_level = 14
+#acoustic_interface_diagnostics_file = outputfiles/acoustic_interface_fragments.txt
+#acoustic_interface_face_filter = bathymetry
+cpml_3d_material_extension = yes
+acoustic_free_surface_gravity = yes
+
+cpml_partition_weight = 3.5
+
+abc_type=cpml
+cpml_layers = 10
+#cpml_thickness_m = 1171.875
+cpml_clamp_outer = yes
+
+#
+# ----------------------------------------------------------------------------
+
+print_matrix_k = no
+
+# ----------------------------------------------------------------------------
+# Profile data
+number_profile_layers = 33
+profile_layers =
+0.000 4744.600 2907.60 2288.3 581.5 290.8
+1000.000 5107.700 3062.30 2404.5 612.5 306.2
+3000.000 5626.500 3230.80 2570.5 646.2 323.1
+5000.000 5991.100 3413.70 2687.1 682.7 341.4
+7000.000 6142.300 3477.30 2735.5 695.5 347.7
+9000.000 6481.700 3542.70 2844.2 708.5 354.3
+11000.000 6555.100 3609.60 2867.6 721.9 361.0
+13000.000 6748.600 3647.00 2929.5 729.4 364.7
+15000.000 6847.400 3684.60 2961.2 736.9 368.5
+17000.000 6773.500 3722.20 2937.5 744.4 372.2
+19000.000 6769.100 3807.20 2936.1 761.4 380.7
+21000.000 7052.600 3895.80 3026.8 779.2 389.6
+23000.000 7321.400 3987.70 3112.9 797.5 398.8
+25000.000 7433.000 3988.90 3148.6 797.8 398.9
+27000.000 7542.800 3991.20 3183.7 798.2 399.1
+29000.000 7561.000 3994.50 3189.5 798.9 399.4
+31000.000 7567.200 4057.70 3191.5 811.5 405.8
+33000.000 7548.900 4124.00 3185.6 824.8 412.4
+35000.000 7516.400 4193.70 3175.2 838.7 419.4
+37000.000 7550.300 4218.80 3186.1 843.8 421.9
+39000.000 7582.800 4244.00 3196.5 848.8 424.4
+41000.000 7603.100 4269.40 3203.0 853.9 426.9
+43000.000 7621.800 4293.60 3209.0 858.7 429.4
+45000.000 7621.200 4317.20 3208.8 863.4 431.7
+47000.000 7618.900 4340.40 3208.0 868.1 434.0
+49000.000 7645.800 4365.50 3216.7 873.1 436.6
+51000.000 7670.900 4389.20 3224.7 877.8 438.9
+53000.000 7698.600 4411.50 3233.5 882.3 441.2
+55000.000 7725.600 4438.70 3242.2 887.7 443.9
+57000.000 7761.500 4465.10 3253.7 893.0 446.5
+59000.000 7792.100 4490.90 3263.5 898.2 449.1
+61000.000 7855.800 4512.60 3283.9 902.5 451.3
+63000.000 7911.500 4533.60 3301.7 906.7 453.4
+#   -----   ------  ------  --------  ------  -------
+#   z_top     Vp      Vs      rho      Qp       Qs
+#   the half-space is also considered as a layer
+
+# ----------------------------------------------------------------------------
+
+# comment if want it to be 100e6
+forces_buffer_size     = 2000000000
+
+# uncommment if want to activate solver barriers
+# enable_timing_barriers = 1
+
+# ----------------------------------------------------------------------------
+
+region_origin_latitude_deg  = 22.5
+region_origin_longitude_deg = 120.8 
+region_depth_shallow_m      = 0.0
+
+region_length_east_m        = 150000.00
+region_length_north_m       = 240000.00
+region_depth_deep_m         = 97500.00
+
+# ----------------------------------------------------------------------------
+
+output_mesh                 = 1
+mesh_only_mode              = 0
+mesh_input_mode             = 0
+output_displacement         = 0
+output_velocity             = 0
+output_parallel             = 0
+simulation_output_rate      = 16
+
+output_displacement_file    = disp.h4d
+output_velocity_file        = vel.h4d
+output_stats_file           = output-stats.txt
+
+# ----------------------------------------------------------------------------
+
+type_of_damping             = bkt2
+simulation_velocity_profile_freq_hz = .00
+
+# bkt parameters
+use_parametric_q_factor             = no
+use_infinite_qk                     = no
+parametric_q_factor_constant        = 1000
+parametric_q_factor_alpha           = 50
+parametric_q_factor_beta            = 1
+
+# ----------------------------------------------------------------------------
+
+region_azimuth_leftface_deg = 0
+source_directory            = inputfiles/sourcefiles
+source_directory_output     = outputfiles/srctmp
+
+# ----------------------------------------------------------------------------
+
+simulation_start_time_sec      = 0.0
+simulation_wave_max_freq_hz    = 2.0
+simulation_end_time_sec        = 120
+simulation_delta_time_sec      = 0.0015
+simulation_node_per_wavelength = 10
+simulation_shear_velocity_min  = 400
+
+# ————————————————————————TOPOGRAPHY——————————————————
+include_topography         	= yes
+computation_method          = FEM
+maximum_octant_level       	= 14
+topographybase_zcoord       = 3750.0
+type_of_etree               = sqd
+consider_nonlinear_topography = no
+min_enclosed_volume_perc      = 0.25
+topography_directory        	= ../../shared/topography
+# ----------------------------------------------------------------------------
+
+mesh_coordinates_for_matlab            = no
+mesh_coordinates_directory_for_matlab  = outputfiles/For_Matlab
+
+mesh_corners_matlab =
+
+     0.00   0.00   240000   120000    0     30000
+#   -----  -----  -----  -----  -----  -----
+#   min_x  min_y  max_x  max_y  min_z  max_z  "X is in the vertical direction of the plan view"
+
+
+# ----------------------------------------------------------------------------
+
+# Output Stations (observation points)
+number_output_stations        = 84
+output_stations_print_rate    = 10
+print_station_velocities      = yes
+print_station_accelerations   = no
+print_station_strains = no
+print_station_stresses = no
+output_stations_directory     = outputfiles/stations
+
+#         Lat             Long        Depth
+# ............................................................................
+output_stations =
+24.586300  120.885190  0.000
+24.539886  120.920545  0.000
+24.012409  120.957294  0.000
+23.809640  120.854330  0.000
+23.881330  120.908220  0.000
+24.564936  120.825756  0.000
+24.183550  120.930140  0.000
+23.957377  120.927670  0.000
+24.170834  120.894796  0.000
+23.696148  120.853233  0.000
+24.056569  120.911688  0.000
+23.487279  120.959367  0.000
+24.425911  121.749006  0.000
+24.329347  121.739307  0.000
+24.575723  121.843858  0.000
+24.521823  121.833114  0.000
+24.466284  121.800798  0.000
+24.437449  121.381300  0.000
+24.597159  121.857302  0.000
+24.445000  121.778311  0.000
+24.488330  121.426660  0.000
+24.609160  121.687500  0.000
+23.598203  121.520174  0.000
+23.172734  121.248256  0.000
+23.972873  121.562664  0.000
+23.975010  121.613486  0.000
+23.812032  121.441614  0.000
+24.162399  121.652385  0.000
+24.118165  121.624485  0.000
+24.014411  121.609426  0.000
+23.684571  121.482677  0.000
+23.497659  121.374458  0.000
+23.451975  121.393593  0.000
+23.382687  121.359433  0.000
+23.264830  121.302641  0.000
+23.219903  121.264537  0.000
+23.707805  121.547557  0.000
+23.651718  121.536318  0.000
+24.308987  121.749420  0.000
+24.009464  121.580456  0.000
+23.993162  121.564546  0.000
+23.867599  121.556821  0.000
+23.406355  121.320403  0.000
+23.430455  121.348659  0.000
+23.965891  121.492787  0.000
+23.870611  121.507332  0.000
+23.754545  121.468787  0.000
+23.897284  121.550868  0.000
+23.668857  121.427475  0.000
+24.206775  121.481739  0.000
+23.347237  121.319127  0.000
+23.787485  121.562657  0.000
+23.493947  121.345110  0.000
+23.988818  121.628458  0.000
+23.316352  121.451163  0.000
+22.972505  121.303974  0.000
+22.615563  121.006874  0.000
+22.781368  121.119304  0.000
+23.097802  121.373148  0.000
+22.752241  121.154867  0.000
+23.125898  121.214696  0.000
+23.101966  121.175916  0.000
+23.095175  121.219174  0.000
+23.051207  121.163852  0.000
+22.970265  121.116726  0.000
+22.902279  121.080044  0.000
+22.859692  121.091749  0.000
+22.776647  121.062868  0.000
+22.698055  121.026622  0.000
+23.356130  121.467600  0.000
+23.244663  121.414106  0.000
+23.191771  121.395655  0.000
+22.878351  121.227631  0.000
+22.796342  121.193761  0.000
+23.132434  121.125107  0.000
+22.974081  121.156366  0.000
+22.962486  121.240917  0.000
+22.838298  121.138553  0.000
+22.771936  121.090931  0.000
+22.729803  121.107924  0.000
+23.187078  121.025060  0.000
+22.595697  120.961696  0.000
+23.025781  121.330409  0.000
+23.148822  121.206105  0.000
+# --------------------------------------------------------------------------
+# Output Plane Information
+
+number_output_planes           = 0
+output_planes_print_rate       = 10
+output_planes_directory        = outputfiles/planes_fullDomain
+
+output_planes =
+22.5             120.800         0       500.0     481     500.0    241        0         0
+
+# ------         ---------     -----     -----    ------   -----    -----     -----     -----
+#  x|lat           y-lon          z       dx        nx       dy       ny       strk        dp
+
+
+# ----------------------------------------------------------------------------
+
+# PlaneWaves. Considers the propagation of vertically incident SV or P waves.
+# ONLY FOR SCATTERERS WITHIN A HOMOGENEOUS HALF-SPACE.
+include_incident_planewaves      = no
+type_of_wave                 = SV
+DRMBox_Noelem_Halfwidth_EW   = 11
+DRMBox_Noelem_Halfwidth_NS   = 11
+DRMBox_Noelem_depth          = 6
+DRMBox_element_size          = 32
+DRM_xo                       = 160
+DRM_yo                       = 160
+
+
+#Function type
+fnc_type          = ricker
+planewave_strike  = 0
+planewave_Z_angle = 0
+
+Ts                = 1.0
+
+#Function type parameters
+# Ricker:
+fc                = 2.5
+Uo                = 0.05
+
+# Displacement time history:
+ug_alongstrike     = inputfiles/groundMotion/S053E_111_CMB.in
+ug_alongnormal     = inputfiles/groundMotion/S053N_111_CMB.in
+no_components      = 2
+
+ug_timestep       = 0.01
+
+
+
+
+# type_of_wave: Vertically incident SV or P
+
+# ----------------------------------------------------------------------------
+include_hmg_halfspace      = no
+etreeBox_xo                = 320
+etreeBox_yo                = 320
+
+etreeBox_lengthEW          = 384
+etreeBox_lengthNS          = 384
+etreeBox_depth             = 96
+
+# Outside the etree box the material properties will be considered homogeneous:
+hmgHS_Vs     = 1600
+hmgHS_Vp     = 2772
+hmgHS_rho    = 1800
+
+
+# ----------------------------------------------------------------------------
+
+softening_factor               = 0
+
+# ----------------------------------------------------------------------------
+
+#domain_surface_corners  =
+#28.02495676  40.79929251
+#28.02207082  41.10318245
+#29.09344027  41.10406796
+#29.09142543  40.80016864
+# -------------   -----------
+#         y-lon         x|lat  4646
+
+
+# ----------------------------------------------------------------------------
+
+stiffness_calculation_method   = effective
+
+# ----------------------------------------------------------------------------
+
+the_threshold_damping          = 0.05
+the_threshold_Vp_over_Vs       = 3.0
+do_damping_statistics          = 0
+
+# ----------------------------------------------------------------------------
+
+# Set to 1 if the results are needed. 0, otherwise.
+
+simulation_displacement_out    = 1
+simulation_velocity_out        = 0
+simulation_output_rate         = 10000000
+
+# ----------------------------------------------------------------------------
+
+# Checkpointing parameters
+# use_checkpoint 0 - no or 1 -yes
+# rate is in steps, if 0 do not write
+
+use_checkpoint     = 0
+checkpointing_rate = 0
+checkpoint_path    = outputfiles/checkpoints
+
+# ----------------------------------------------------------------------------
+
+include_nonlinear_analysis      =  no
+
+geostatic_loading_time_sec      = 0
+geostatic_cushion_time_sec      = 0
+approximate_geostatic_state     = no
+
+material_plasticity_type        = rate_independant
+material_model                  = vonMises_BAE
+surface_groundwatertable        = no
+error_tolerance                 = 1.0e-1
+backbone_errTol                 = 1.0e-5
+stiff_damp                      = 0.0
+freq_stiff_damp                 = 20
+tension_cutoff                  = no
+material_properties_count       = 2
+no_substeps                     = 100
+material_properties_list        =
+
+    700         75E3                0.0                 0             0.0              0                       0                0.0               0.2               1.2          0          0.0          0.0         0.0          0.0           0.0
+    800         75E3                0.0                 0             0.0              0                       0                0.0               0.2               1.2          0          0.0          0.0         0.0          0.0           0.0
+#  =-=-=-=   =-=-=-=-=-=-=     =-=-=-=-=-=-=       =-=-=-=-=-=    =-=-=-=-=-=-=   =-=-=-=-=-=-=          =-=-=-=-=-=-=      =-=-=-=-=-=-=      =-=-=-=-=-=        =-=-=-=-=    =-=-=-=-=   =-=-=-=-=  =-=-=-=-=-=  =-=-=-=-=   =-=-=-=-=     =-=-=-=-=
+#     Vs       cohesion/Su     friction angle      strainrate      sensitivity    Iso_hardening_modulus   dilatancy_angle   Gamma0/GammaRef  psi/beta/gamma_off    m/s/eta     theta1      theta2       theta3       theta4       theta5       phi_RO
+#                                                                                                                              FAM-FAO           EXP-MKZ-RO       EXP-MKZ-RO    GQ/H        GQ/H         GQ/H         GQ/H         GQ/H          RO
+
+# approximate_geostatic_state     = no/yes
+# “yes” assumes an initial stress state with (Ko=1-sinφ) as coefficient of lateral earth pressure at rest.
+
+# material_plasticity_type                : rate_dependant/rate_independant
+
+# material_model                          : linear, vonMises_EP, vonMises_FAO, vonMises_FAM, vonMises_BOH, vonMises_BOE, DruckerPrager, MohrCoulomb,
+# Notes: vonMises_FAO and  vonMises_FAM  use kinematic hardening modulus to simulate clays in undrained conditions (very rapid phenomena).
+#        vonMises_FAO: Original Frederich-Armstrong formulation. Gamma0 is obtained from the modulus reductions curves. Gamma0 defines the maximum linear elastic shear stress “So=G*Gamma0”.
+#                      psi= Hkin/mu is the ratio between the kinematic hardening modulus and mu.
+#        vonMises_FAM: Modified Frederich-Armstrong formulation. No elastic region is considered, thus Gamma=0. The modification generates closed hysteric loops under symmetric loading.
+#        vonMises_EP : Elastoplastic. Gamma0 and psi are set to zero. This model generates elasto-plastic behavior with Tao_max=2Su/sqrt(3).
+#        vonMises_BAH: Borja and Amies (1994) model for hyperbolic hardening function.  H=psi*mu*(kappa)^m. “psi” and “m” are calibrated from the target G/Gmax curve. “kappa” is a plastic variable
+#        vonMises_BAE: Borja and Amies (1994) model for exponential hardening function. H= 3mu * kappa^2 / (1+2*kappa). No calibration is needed.
+#        vonMises_GQH: Groholski et al (2016) Hardening function derivated from ecs. (10) and (13)
+#        vonMises_MKZ: Matasovic(1994) Hardening function corresponding to the following backbone function: tau_bar=gamma_bar/(1+beta*gamma_bar^s)
+#        vonMises_RO : Ramberg Osgood. Hardening function corresponding to the following backbone function: gamma=tau/Gmax + alpha * tau^eta/(Gmax*tau_y^(eta-1)).
+#                      Where phi_RO = tau_y/tao_Max, and tao_Max=2Su/sqrt(3). Variable alpha depends on the offset strain, i.e., alpha = gamma_off*Gmax/tao_Max
+
+
+
+# tension_cutoff                          : yes/no. remove/keep tensile stresses. Only for Mohr-Coulomb and Drucker-Prager material models
+
+# Yield potential                         : Drucker-Prager: sqrt(J2) + alfa*(I1) - gamma*(c + hard_modulus*ep)
+#                                           Mohr-Coulomb  : (σ1 - σ3) + (σ1 +σ3)sinφ - 2cosφ(c + hard_modulus*ep). With σ1 > σ2 > σ3
+#                                           where:
+#                                           c    : soil cohesion
+#                                           φ    : friction angle
+#                                           alpha: 2sinφ/(sqrt(3)(3-sinφ))
+#                                           gamma: 6cosφ/(sqrt(3)(3-sinφ))
+
+# Flow potential                          : Drucker-Prager: sqrt(J2) + beta(I1)
+#                                           Mohr-Coulomb  : Six yield functions of the form : (σ2 - σ1) + (σ2 +σ1)sin(D)
+#                                           where:
+#                                           beta: 2sin(D)/(sqrt(3)(3-sin(D)))
+#                                           c   : soil cohesion
+#                                           D   : dilatancy angle
+
+# effective plastic strain def            : ep=gamma/(3Beta)*d[Ep_kk]/dt
+
+
+
+
+
+# ----------------------------------------------------------------------------
+
+include_buildings             = no
+
+number_of_buildings           = 1
+min_octant_size_m             = 100
+surface_shift_m               = 400
+buildings_n_factor            = 1
+
+consider_fixed_base           = no
+fixedbase_input_dt            = 0.02
+fixedbase_input_dir           = results/stations
+fixedbase_input_sufix         = station
+fixedbase_input_startindex    = 448
+
+building_properties =
+
+100        200    100    200    100     200 1000  500  1000   1000  500  1000
+# -----  -----  -----  -----  -----  ------  ---  ---  ----    ---  ---  ----
+# min_x  max_x  min_y  max_y  depth  height   Vp   Vs   Rho     Vp   Vs   Rho
+#                                            --------------  ----------------
+#                                            building props  foundation props
+
+# ----------------------------------------------------------------------------
+# DRM
+implement_drm  = no
+drm_directory  = outputfiles/DRM
+
+which_drm_part = part0
+
+#                   part0  part1 or part2
+#............................................................................
+
+
+#ll be 11.72
+drm_edgesize =  97.65625
+
+part1_delta_t  = 0.01
+part1_simulation_time  = 1
+
+drm_print_rate = 1
+
+drm_offset_x = 29003.90625
+drm_offset_y = 25683.59375
+
+
+drm_boundary =
+
+    3125.00     1074.21875    9375.00     5175.78125      1269.53125
+#   min_x       min_y         max_x       max_y           depth
+# ............................................................................
+
+# New parameters from Ricardo and Yigit
+use_progressive_meshing        = 0
+

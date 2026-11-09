@@ -1,0 +1,52 @@
+{
+ "_comment": "run 16: run 15 case d (3-band amplitude term W=2, slip-scaled rise) + within-patch rupture propagation PATCH_SMEAR_KM=7 (centroid-preserving boxcar of 7 km / v_rup on every patch STF)",
+ "INITIAL_MODEL": "zero",
+ "INITIAL_RISE_S": 2.0,
+ "INITIAL_VRUP_MPS": 2500.0,
+ "SMOOTH_BASELINE_MODE": "fixed",
+ "SLIP_SMOOTH_REF": 0.25,
+ "RUP_SMOOTH_REF": 62500.0,
+ "LAMBDA_SLIP": 15.0,
+ "LAMBDA_RUP": 30.0,
+ "LAMBDA_MOMENT": 10.0,
+ "SLIP_BOUNDS": [
+  0.0,
+  4.0
+ ],
+ "RAKE_BOUNDS": [
+  30.0,
+  130.0
+ ],
+ "T1_BOUNDS": [
+  0.25,
+  2.0
+ ],
+ "T2_BOUNDS": [
+  0.25,
+  2.0
+ ],
+ "V_RUP_MIN": 1.5,
+ "V_RUP_MAX": 3.5,
+ "HIGHPASS_CUTOFF_HZ": 0.05,
+ "LOWPASS_CUTOFF_HZ": 0.25,
+ "CHECKPOINT_BASENAME": "d_smear7_model",
+ "USE_STATIC_GNSS": true,
+ "STATIC_GNSS_WEIGHT": 150.0,
+ "STATIC_GNSS_USE_VERTICAL": true,
+ "STATIC_GNSS_MIN_SIGMA": 0.005,
+ "RNG_SEED": 6,
+ "FROZEN_PARAMS": [
+  "t1",
+  "t2"
+ ],
+ "RISE_TIME_MODE": "slip_scaled",
+ "RISE_SCALE_S": 2.0,
+ "AMP_MISFIT_WEIGHT": 2.0,
+ "AMP_MISFIT_BANDS_HZ": [
+  0.05,
+  0.1,
+  0.15,
+  0.25
+ ],
+ "PATCH_SMEAR_KM": 7.0
+}
