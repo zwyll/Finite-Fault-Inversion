@@ -28,6 +28,8 @@ is separated from path/site effects with aftershock point-source runs and a data
   growing late motion). The same 10 layers held at 2 and 4 Hz because the element halves with fmax. Always run
   `broadband/check_late_motion.py` on a new frequency/mesh (growth of the last 10 s vs the previous 10 s; growing receivers
   = PML problem). `cpml_partition_weight 3.5` balances the PML ranks; the ocean (acoustic) ranks remain under-loaded.
+  The CPML thickness scales as 1/fmax: with 0.5 Hz kernels (A3) it doubles (Hualien 4.7 km at 1 Hz → 9.4 km), so keep
+  stations and fault about 10 km or more from the lateral faces (Ridgecrest used an 8 km station margin with 1 Hz kernels).
 * Velocity model: 3-D tomography + DEM + ocean (acoustic) on the solver's node grid; Vs floor (400 m/s here) and the lack
   of site layers are the main known limitation above 1 Hz (vertical excess, see D1). Q: Hercules uses `qs.in/qp.in` in the
   material directory if present, else Qs = 0.1 Vs, Qp = 2 Qs; the profile-table Q is ignored for 3-D models.
@@ -50,6 +52,19 @@ is separated from path/site effects with aftershock point-source runs and a data
   `mu_area.npy` (ρVs² at the patch × area, for the moment constraint), station manifest.
 * Cost scales with the number of stations, not patches: refining the fault grid later is free. Extra receiver points
   (aftershock hypocentres, D1) can be added to the same runs at no cost — do it from the start.
+* **Kernel fmax = 2 × the top of the inversion band** (0.5 Hz for 0.05–0.25 Hz, i.e. 20 points per wavelength at 0.25 Hz;
+  added 2026-11-12 after Ridgecrest). Hualien and Ridgecrest used 1 Hz kernels although the inversion never uses anything
+  above 0.25 Hz (A5.1). At Ridgecrest the 1 Hz kernels (175 runs, 5.7 h on 128 nodes ≈ 730 node-hours) were the largest
+  single compute item: more than both 4 Hz forward runs together (≈ 490) and about 20 × both 2 Hz runs (≈ 35). At 0.5 Hz
+  the mesh has about 6 × fewer elements (6.3 × per octave measured at Ridgecrest, 1 → 2 Hz) and twice the time step, so
+  roughly 1/10 of the cost (estimate, not run); the 1 Hz import cases were already communication-bound on 128 nodes, so run the
+  0.5 Hz cases on fewer nodes (untested). The CPML doubles in thickness (A1).
+  What 1 Hz kernels buy: local predictions to 1 Hz in seconds. Ridgecrest used them for the 0.05–0.5 Hz band tests (rejected
+  for both events), the rise-time diagnosis and a fit prediction of the new rise rule before the 2 Hz run, aftershock
+  point-source path tests, and a check of the random sub-source draw. With 0.5 Hz kernels each of these becomes a forward
+  run (Part C; Ridgecrest 2 Hz ≈ 35 node-hours for both events). Above 0.5 Hz the 1 Hz kernels matched the 2 Hz run in
+  amplitude but not in phase (zero-lag cc 0.12–0.21 at 0.5–1 Hz). Choose 1 Hz only if an inversion above 0.25 Hz or many
+  local source comparisons at 0.5–1 Hz are planned.
 
 ### A4. Data (`process_tsmip.py`)
 * Counts → acceleration (response constant) → pre-event mean removed → velocity → pre-event trend removed → anti-aliased
@@ -204,7 +219,7 @@ exact hypocentres (one mesh import each). Compare with the same metrics. What it
 ---
 
 ## Checklist (order of operations)
-1. Domain, model, CPML (10 layers), station list; mesh at the inversion fmax.
+1. Domain, model, CPML (10 layers), station list; mesh at the kernel fmax (2 × the top of the inversion band, A3).
 2. Reciprocity runs (3 per station) + one SRFH validation run; assemble kernels; also store strains at candidate aftershock
    hypocentres.
 3. Process data; exclusion list; alignment/forward check with the reference model.
