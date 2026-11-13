@@ -178,6 +178,10 @@ T_MIN = 1e-8
 COOLING = 0.95
 MAX_OUTER = 300
 INNER_PER_TEMP = 4000
+MOVE_ALL_PARAMS = False       # True: one move perturbs every free parameter of the chosen subfault (WISP style); False: one random parameter
+MOVE_STEP_MODE = 'gauss'      # 'gauss': fixed Gaussian steps; 'asa': WISP-style heavy-tailed steps that shrink with T
+ASA_TAU0 = 0.01               # 'asa' step scale at T0 (WISP's starting temperature)
+ASA_TAU_POWER = 0.5           # 'asa': tau = ASA_TAU0 * (T/T0)**ASA_TAU_POWER
 
 # Random seed for reproducibility (set to None for random)
 RNG_SEED = None
@@ -385,7 +389,28 @@ def clamp(val, lo, hi):
     return min(max(val, lo), hi)
 
 
+_ASA_TAU = None  # current 'asa' step scale (None = ASA_TAU0, i.e. T = T0, as in the T0 calibration)
+
+
+def _propose_asa(rng, val, bounds):
+    lo, hi = bounds
+    span = hi - lo
+    if span <= 0.0:
+        return clamp(val, lo, hi)
+    tau = ASA_TAU0 if _ASA_TAU is None else _ASA_TAU
+    cand = val
+    for _ in range(1000):
+        u = rng.random()
+        y = math.copysign(tau * ((1.0 + 1.0 / tau) ** abs(2.0 * u - 1.0) - 1.0), u - 0.5)
+        cand = val + y * span
+        if lo <= cand <= hi:
+            return cand
+    return clamp(cand, lo, hi)
+
+
 def propose_param(rng, val, bounds, step, wrap=False):
+    if MOVE_STEP_MODE == 'asa':
+        return _propose_asa(rng, val, bounds)
     lo, hi = bounds
     if wrap:
         # For rake (degrees), wrap around [-180,180]
@@ -1463,25 +1488,27 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
 
     for _ in range(int(max(1, warmup_moves))):
         sf = rng.integers(0, N_SUBFAULTS)
-        which = rng.integers(0, 5)
+        _whichs = [0, 1, 2, 3, 4] if MOVE_ALL_PARAMS else [rng.integers(0, 5)]
         base = 4 * sf
         dist = float(subfault_distances[sf])
         params_k = [x[base+0], x[base+1], x[base+2], x[base+3], x[4*N_SUBFAULTS + sf]]  # rupture velocity stored
-        if which == 0:
-            params_k[0] = propose_param(rng, params_k[0], SLIP_BOUNDS, step_slip)
-        elif which == 1:
-            params_k[1] = propose_param(rng, params_k[1], RAKE_BOUNDS, step_rake, wrap=True)
-        elif which == 2:
-            params_k[2] = propose_param(rng, params_k[2], T1_BOUNDS, step_t1)
-        elif which == 3:
-            params_k[3] = propose_param(rng, params_k[3], T2_BOUNDS, step_t2)
-        else:
-            # Propose directly in rupture velocity space (m/s)
-            vmin = V_RUP_MIN * 1000.0
-            vmax = V_RUP_MAX * 1000.0
-            v_curr = max(float(params_k[4]), 1e-6)
-            v_prop = propose_param(rng, v_curr, (vmin, vmax), step_rup_vel)
-            params_k[4] = v_prop  # store velocity
+        for which in _whichs:
+            if which == 0:
+                params_k[0] = propose_param(rng, params_k[0], SLIP_BOUNDS, step_slip)
+            elif which == 1:
+                params_k[1] = propose_param(rng, params_k[1], RAKE_BOUNDS, step_rake, wrap=True)
+            elif which == 2:
+                params_k[2] = propose_param(rng, params_k[2], T1_BOUNDS, step_t1)
+            elif which == 3:
+                params_k[3] = propose_param(rng, params_k[3], T2_BOUNDS, step_t2)
+            else:
+                # Propose directly in rupture velocity space (m/s)
+                vmin = V_RUP_MIN * 1000.0
+                vmax = V_RUP_MAX * 1000.0
+                v_curr = max(float(params_k[4]), 1e-6)
+                v_prop = propose_param(rng, v_curr, (vmin, vmax), step_rup_vel)
+                params_k[4] = v_prop  # store velocity
+        which = min(_whichs)  # 0 when slip changed (static GNSS update)
 
         # Compute delta contribution for this subfault
         # Convert stored velocity to rupture time for forward model
@@ -2170,30 +2197,36 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
         uphill_acc = 0
         downhill_prop = 0
         downhill_acc = 0
+        if MOVE_STEP_MODE == 'asa':
+            globals()['_ASA_TAU'] = ASA_TAU0 * (T / T0_global) ** ASA_TAU_POWER
+            if outer % 50 == 0:
+                print(f"  [asa] step scale tau={_ASA_TAU:.3e} at T={T:.3e}")
         for inner in range(INNER_PER_TEMP):
             total_moves += 1
             # Pick random subfault and parameter index (0..4)
             sf = rng.integers(0, N_SUBFAULTS)
-            which = rng.integers(0, 5)
+            _whichs = [0, 1, 2, 3, 4] if MOVE_ALL_PARAMS else [rng.integers(0, 5)]
             base = 4 * sf
             # Current params for this subfault (rupture velocity stored)
             params_k = [x[base+0], x[base+1], x[base+2], x[base+3], x[4*N_SUBFAULTS + sf]]
             # Propose
-            if which == 0:
-                params_k[0] = propose_param(rng, params_k[0], SLIP_BOUNDS, step_slip)
-            elif which == 1:
-                params_k[1] = propose_param(rng, params_k[1], RAKE_BOUNDS, step_rake, wrap=True)
-            elif which == 2:
-                params_k[2] = propose_param(rng, params_k[2], T1_BOUNDS, step_t1)
-            elif which == 3:
-                params_k[3] = propose_param(rng, params_k[3], T2_BOUNDS, step_t2)
-            elif which == 4:
-                # Propose directly in rupture velocity space (m/s)
-                vmin = V_RUP_MIN * 1000.0
-                vmax = V_RUP_MAX * 1000.0
-                v_curr = max(float(params_k[4]), 1e-6)
-                v_prop = propose_param(rng, v_curr, (vmin, vmax), step_rup_vel)
-                params_k[4] = v_prop  # store velocity
+            for which in _whichs:
+                if which == 0:
+                    params_k[0] = propose_param(rng, params_k[0], SLIP_BOUNDS, step_slip)
+                elif which == 1:
+                    params_k[1] = propose_param(rng, params_k[1], RAKE_BOUNDS, step_rake, wrap=True)
+                elif which == 2:
+                    params_k[2] = propose_param(rng, params_k[2], T1_BOUNDS, step_t1)
+                elif which == 3:
+                    params_k[3] = propose_param(rng, params_k[3], T2_BOUNDS, step_t2)
+                elif which == 4:
+                    # Propose directly in rupture velocity space (m/s)
+                    vmin = V_RUP_MIN * 1000.0
+                    vmax = V_RUP_MAX * 1000.0
+                    v_curr = max(float(params_k[4]), 1e-6)
+                    v_prop = propose_param(rng, v_curr, (vmin, vmax), step_rup_vel)
+                    params_k[4] = v_prop  # store velocity
+            which = min(_whichs)  # 0 when slip changed (static GNSS update)
 
             # Convert stored velocity to rupture time for forward model
             dist = float(subfault_distances[sf])
