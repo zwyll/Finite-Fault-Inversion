@@ -215,6 +215,7 @@ FFT_COMPLEX64 = True          # Store cached FFTs as complex64 to save memory (s
 USE_GPU_FORWARD = True        # Keep G, d_obs, d_syn on GPU and do forward on GPU when possible
 FAST_GPU_MOVE = False         # fast GPU proposal evaluation (_FastGPUMove); L1/L2 + correlation (+ amplitude) misfit only
 FAST_GPU_DTYPE = 'float64'    # 'float64' = the engine's arithmetic; 'float32' = single-precision spectra and traces
+FAST_GPU_LAZY = True          # FAST_GPU_MOVE: closed-form source spectrum, stored FFT plans, arrays written only on acceptance
 FAST_CPU_MOVE = False         # fast CPU proposal evaluation (_FastCPUMove), used when the GPU path is off
 FAST_CPU_THREADS = 1          # Python threads over the traces for FAST_CPU_MOVE
 FAST_T0_CALIBRATION = True    # with a fast move path: T0 calibration trial moves go through it (not the CPU forward + filter)
@@ -1879,6 +1880,130 @@ class _FastCPUMove:
 
 
 
+
+class _FastGPUMove2(_FastGPUMove):
+    """FAST_GPU_MOVE with FAST_GPU_LAZY: the same forward model and misfit as _FastGPUMove with less work per proposal.
+      * the spectrum of the slip-rate function in closed form (sums of geometric series) times slip and patch-smear
+        sinc, once per frequency bin, instead of sampling the function, a forward FFT, and a double-precision sinc and
+        product for every trace and bin,
+      * the inverse FFT through a stored cuFFT plan into a fixed buffer: no copy of the input, and the 1/n scaling
+        applied where the trace is read instead of in a separate pass,
+      * nothing written for a proposal except the normalised synthetic that the amplitude bands need; the new
+        contribution and the new synthetic are written only when the engine accepts the move (commit), in place.
+    The proposal's misfit equals _FastGPUMove's to rounding (the closed-form spectrum differs from the FFT of the
+    sampled function by rounding errors)."""
+
+    _SRC2 = r"""
+extern "C" __global__ void move_stats2(const T* x, const T* dsyn, const T* vm, const int ns, const T* cold,
+                                       const T* inv_rms, const int n, const int npad, T* y, double* out) {
+  const int tr = blockIdx.x; const size_t off = (size_t)tr * n; const size_t offv = (size_t)tr * npad;
+  const double w = inv_rms[tr]; const T fn = (T)npad;
+  double a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    const int j = i - (ns > 0 ? ns : 0);
+    const T c = (j >= 0) ? vm[offv + j] / fn : (T)0;
+    double p = (double)dsyn[off + i] + ((double)c - (double)cold[off + i]);
+    double yy = p * w; y[off + i] = (T)yy; double xx = x[off + i]; double d = xx - yy;
+    a0 += fabs(d); a1 += d * d; a2 += yy; a3 += yy * yy; a4 += xx * yy; }
+  __shared__ double s[5][512];
+  s[0][threadIdx.x] = a0; s[1][threadIdx.x] = a1; s[2][threadIdx.x] = a2; s[3][threadIdx.x] = a3; s[4][threadIdx.x] = a4;
+  __syncthreads();
+  for (int st = blockDim.x / 2; st > 0; st >>= 1) {
+    if (threadIdx.x < st) for (int k = 0; k < 5; k++) s[k][threadIdx.x] += s[k][threadIdx.x + st];
+    __syncthreads(); }
+  if (threadIdx.x == 0) for (int k = 0; k < 5; k++) out[tr * 5 + k] = s[k][0];
+}
+extern "C" __global__ void commit_move(const T* vm, const int ns, const int n, const int npad, T* cold, T* dsyn) {
+  const int tr = blockIdx.x; const size_t off = (size_t)tr * n; const size_t offv = (size_t)tr * npad;
+  const T fn = (T)npad;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    const int j = i - (ns > 0 ? ns : 0);
+    const T c = (j >= 0) ? vm[offv + j] / fn : (T)0;
+    double p = (double)dsyn[off + i] + ((double)c - (double)cold[off + i]);
+    dsyn[off + i] = (T)p; cold[off + i] = c; }
+}"""
+
+    def __init__(self, G_matrix_gpu, d_obs_gpu, trace_rms, cp):
+        super().__init__(G_matrix_gpu, d_obs_gpu, trace_rms, cp)
+        from cupy.cuda import cufft
+        T = 'float' if self.f32 else 'double'
+        cs, fs = ('complex64', 'float32') if self.f32 else ('complex128', 'float64')
+        ntr = self.ntr
+        self.cc_k = cp.ElementwiseKernel(
+            'int32 n1, int32 n2, float64 T1, float64 T2, float64 dt, int32 npad, float64 S, float64 Tsm', f'{cs} o',
+            '''const double th = 2.0 * M_PI * (double)i / (double)npad; const double tt = T1 + T2;
+               const double a1 = M_PI * dt / T1, a2 = M_PI * dt / T2, b2 = M_PI * (n1 * dt - T1) / T2;
+               double sb, cb, sp, cph; sincos(b2, &sb, &cb); sincos(th * n1, &sp, &cph);
+               complex<double> s1 = dsum(th, n1) - 0.5 * (dsum(th - a1, n1) + dsum(th + a1, n1));
+               complex<double> s2 = dsum(th, n2) + 0.5 * (complex<double>(cb, sb) * dsum(th - a2, n2)
+                                                         + complex<double>(cb, -sb) * dsum(th + a2, n2));
+               complex<double> c = (s1 + complex<double>(cph, -sp) * s2) / tt;
+               const double xx = (double)i / ((double)npad * dt) * Tsm;
+               const double sc = (xx == 0.0) ? 1.0 : sin(M_PI * xx) / (M_PI * xx);
+               c = c * (S * sc);
+               o = ''' + cs.replace('complex64', 'complex<float>').replace('complex128', 'complex<double>') + '''(c);''',
+            f'fast_cc_{fs}',
+            preamble='''
+               // sum_{m=0}^{n-1} exp(-i phi m) = exp(-i phi (n-1)/2) sin(n phi/2) / sin(phi/2)
+               __device__ complex<double> dsum(double phi, int n) {
+                 if (n <= 0) return complex<double>(0.0, 0.0);
+                 phi -= 2.0 * M_PI * rint(phi / (2.0 * M_PI));
+                 const double h = 0.5 * phi; double sh, ch, sa, ca;
+                 sincos(h, &sh, &ch); sincos(h * (n - 1), &sa, &ca);
+                 const double r = (fabs(sh) < 1e-12) ? (double)n : (sa * ch + ca * sh) / sh;
+                 return complex<double>(r * ca, -r * sa); }''')
+        self.comb2 = cp.ElementwiseKernel(
+            f'{cs} gss, {cs} gds, {cs} cc, {fs} cr, {fs} sr', f'{cs} o', 'o = (gss * cr + gds * sr) * cc;',
+            f'fast_comb2_{fs}')
+        mod = cp.RawModule(code=self._SRC2.replace('T*', f'{T}*').replace('(T)', f'({T})').replace('const T ', f'const {T} '))
+        self.k_stats2, self.k_commit = mod.get_function('move_stats2'), mod.get_function('commit_move')
+        nfp = self.npad // 2 + 1
+        self.ccb = cp.empty(nfp, self.ct)
+        self.spec = cp.empty((ntr, nfp), self.ct)
+        self.vm = cp.empty((ntr, self.npad), self.rt)
+        self.Y = cp.empty((ntr, self.nf), self.ct)
+        self.plan_inv = cufft.Plan1d(self.npad, cufft.CUFFT_C2R if self.f32 else cufft.CUFFT_Z2D, ntr)
+        self.plan_fwd = cufft.Plan1d(N_POINTS, cufft.CUFFT_R2C if self.f32 else cufft.CUFFT_D2Z, ntr)
+        self._inv_dir, self._fwd_dir = cufft.CUFFT_INVERSE, cufft.CUFFT_FORWARD
+        self._ns = None
+
+    def move(self, sf, params, old, d_syn):
+        """Return (waveform misfit as a device scalar, None, None); commit() applies the proposal in place."""
+        ntr, N = self.ntr, N_POINTS
+        S, rake_deg, T1, T2, t_rup = params[:5]
+        v_rup = params[5] if len(params) > 5 else None
+        T1 = max(float(T1), DT); T2 = max(float(T2), DT)
+        n1, n2 = int(round(T1 / DT)), int(round(T2 / DT))
+        Tsm = PATCH_SMEAR_KM * 1000.0 / max(float(v_rup), 1e-6) if (PATCH_SMEAR_KM > 0.0 and v_rup is not None) else 0.0
+        if n1 + n2 <= 0 or n1 + n2 > N:
+            self.ccb.fill(0.0)
+        else:
+            self.cc_k(np.int32(n1), np.int32(n2), T1, T2, DT, np.int32(self.npad), float(S), Tsm, self.ccb)
+        r = math.radians(float(rake_deg))
+        self.comb2(self.Gss[sf], self.Gds[sf], self.ccb, self.rt(math.cos(r)), self.rt(math.sin(r)), self.spec)
+        self.plan_inv.fft(self.spec, self.vm, self._inv_dir)
+        ns = int(round(float(t_rup) / DT)); self._ns = ns
+        self.k_stats2((ntr,), (512,), (self.x, d_syn, self.vm, np.int32(ns), old, self.inv, np.int32(N), np.int32(self.npad),
+                                       self.y, self.sums))
+        if self.nbands:
+            self.plan_fwd.fft(self.y, self.Y, self._fwd_dir)
+            self.k_bp((ntr,), (128,), (self.Y, np.int32(self.nf), self.lo, self.hi, np.int32(self.nbands), self.bp))
+        self.k_fin((1,), (256,), (self.sums, self.mx, self.sx, self.sxx, self.bp, self.Po, np.int32(ntr), np.int32(N_COMPONENTS),
+                                  np.int32(self.nbands), np.int32(N), float(WAVELET_L1_WEIGHT), float(WAVELET_L2_WEIGHT),
+                                  float(WAVELET_LOW_GROUP_WEIGHT), float(WAVELET_HIGH_GROUP_WEIGHT),
+                                  float(AMP_MISFIT_WEIGHT), float(FREQ_GROUP_MIN_STD), self.clip[0], self.clip[1], self.total))
+        return self.total[0], None, None
+
+    def commit(self, old, d_syn):
+        """Apply the last proposal: old <- new contribution, d_syn <- d_syn + new - old (both in place)."""
+        self.k_commit((self.ntr,), (512,), (self.vm, np.int32(self._ns), np.int32(N_POINTS), np.int32(self.npad), old, d_syn))
+
+    def contrib(self, sf, params):
+        """Contribution of subfault sf with these parameters, as a new array (start-up and replica exchange)."""
+        c = self.cp.zeros(self.ntr * N_POINTS, self.rt); z = self.cp.zeros(self.ntr * N_POINTS, self.rt)
+        self.move(sf, params, c, z); self.commit(c, z)
+        return c
+
 def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip=0.0, static_gnss=None):
     """
     Run Simulated Annealing with optional Replica Exchange Parallel Tempering.
@@ -1983,8 +2108,13 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
         try:
             d_obs_gpu = cp.asarray(d_obs_f)
             G_matrix_gpu = cp.asarray(G_matrix)
-            Gss_f_list_gpu, Gds_f_list_gpu = precompute_g_ffts_gpu(G_matrix_gpu, cp)
-            print("[GPU] Precomputed G FFTs for all subfaults")
+            if (FAST_GPU_MOVE and FAST_GPU_LAZY and USE_L1L2_CORR_TIME_MISFIT and not USE_WAVELET_MISFIT
+                    and not USE_SPECTRAL_GROUP_MISFIT and not USE_ENVELOPE_CORRELATION_TIME and NORMALIZE_TRACES
+                    and N_POINTS_USED == N_POINTS):
+                print("[GPU] fast move: the full-length G FFTs of the standard path are not needed, skipped")
+            else:
+                Gss_f_list_gpu, Gds_f_list_gpu = precompute_g_ffts_gpu(G_matrix_gpu, cp)
+                print("[GPU] Precomputed G FFTs for all subfaults")
         except Exception as _e:
             print(f"WARNING: GPU FFT precompute failed, disabling GPU forward: {_e}")
             gpu_enabled = False
@@ -2002,6 +2132,8 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
     _fastc = None
     if gpu_enabled:
         n_tr = N_STATIONS * N_COMPONENTS
+        if Gss_f_list_gpu is None:      # lean fast path: it also builds the contributions
+            _fast = _FastGPUMove2(G_matrix_gpu, d_obs_gpu, trace_rms, cp)
         contribs_gpu = []
         for k in range(N_SUBFAULTS):
             v_k = max(x[4*N_SUBFAULTS + k], 1e-6)
@@ -2010,9 +2142,10 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
             params_k = (
                 x[4*k + 0], x[4*k + 1], x[4*k + 2], x[4*k + 3], t_k, x[4*N_SUBFAULTS + k]
             )
-            ck = subfault_forward_contrib_from_fft_gpu(params_k, Gss_f_list_gpu[k], Gds_f_list_gpu[k], cp)
+            ck = (_fast.contrib(k, params_k) if Gss_f_list_gpu is None else
+                  subfault_forward_contrib_from_fft_gpu(params_k, Gss_f_list_gpu[k], Gds_f_list_gpu[k], cp))
             contribs_gpu.append(ck)
-        d_syn_gpu = cp.sum(cp.stack(contribs_gpu, axis=0), axis=0)
+        d_syn_gpu = cp.sum(cp.stack(contribs_gpu, axis=0), axis=0, dtype=cp.float64)
         d_syn_f = d_syn_gpu
         # Persistent GPU buffers for misfit evaluation (avoid per-iteration allocs)
         obs_flat_gpu = cp.empty(n_tr * N_POINTS_USED, dtype=cp.float64)
@@ -2020,11 +2153,12 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
         tr_rms_gpu = cp.asarray(trace_rms)
         if (FAST_GPU_MOVE and USE_L1L2_CORR_TIME_MISFIT and not USE_WAVELET_MISFIT and not USE_SPECTRAL_GROUP_MISFIT
                 and not USE_ENVELOPE_CORRELATION_TIME and NORMALIZE_TRACES and N_POINTS_USED == N_POINTS):
-            _fast = _FastGPUMove(G_matrix_gpu, d_obs_gpu, trace_rms, cp)
-            if _fast.f32:
-                contribs_gpu = [c.astype(cp.float32) for c in contribs_gpu]
-                d_syn_gpu = d_syn_gpu.astype(cp.float32)
-                d_syn_f = d_syn_gpu
+            if _fast is None:
+                _fast = (_FastGPUMove2 if FAST_GPU_LAZY else _FastGPUMove)(G_matrix_gpu, d_obs_gpu, trace_rms, cp)
+            # own, contiguous arrays in the fast path's precision (commit() writes into them)
+            contribs_gpu = [cp.ascontiguousarray(c, dtype=_fast.rt).reshape(-1) for c in contribs_gpu]
+            d_syn_gpu = cp.array(d_syn_gpu, dtype=_fast.rt, order='C').reshape(-1)
+            d_syn_f = d_syn_gpu
             print(f"[GPU] fast move enabled ({FAST_GPU_DTYPE}, FFT length {_fast.npad} instead of {N_PAD})")
         elif FAST_GPU_MOVE:
             print("[GPU] FAST_GPU_MOVE requested but the misfit settings are not supported; using the standard path")
@@ -2394,8 +2528,11 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                 x[base+3] = params_k[3]
                 x[4*N_SUBFAULTS + sf] = params_k[4]
                 if gpu_enabled:
-                    contribs_gpu[sf] = contrib_new_gpu
-                    d_syn_gpu = d_syn_prop_gpu
+                    if _fast is not None and contrib_new_gpu is None:
+                        _fast.commit(contribs_gpu[sf], d_syn_gpu)     # in place
+                    else:
+                        contribs_gpu[sf] = contrib_new_gpu
+                        d_syn_gpu = d_syn_prop_gpu
                     d_syn_f = d_syn_gpu
                 else:
                     contribs[sf] = contrib_new
@@ -2436,7 +2573,15 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
 
         # Detailed diagnostics: waveform breakdown and regularization components
         try:
-            if gpu_enabled:
+            if gpu_enabled and _fast is not None:
+                # the same breakdown on the device (obs_flat_gpu holds the normalised observations)
+                syn_flat_gpu[:] = (d_syn_gpu.reshape(n_tr, N_POINTS) / tr_rms_gpu[:, None]).ravel()
+                f_wave_curr, det = compute_time_combined_misfit_gpu(
+                    obs_flat_gpu, syn_flat_gpu, n_tr, N_POINTS_USED,
+                    l1_weight=WAVELET_L1_WEIGHT, l2_weight=WAVELET_L2_WEIGHT,
+                    low_weight=WAVELET_LOW_GROUP_WEIGHT, high_weight=WAVELET_HIGH_GROUP_WEIGHT,
+                    return_details=True, cp=cp)
+            elif gpu_enabled:
                 f_wave_curr, det = compute_waveform_misfit(d_obs_f, cp.asnumpy(d_syn_f), trace_rms, return_details=True)
             else:
                 f_wave_curr, det = compute_waveform_misfit(d_obs_f, d_syn_f, trace_rms, return_details=True)
@@ -2600,9 +2745,14 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                             params_k = (
                                 x[4*k + 0], x[4*k + 1], x[4*k + 2], x[4*k + 3], t_k, x[4*N_SUBFAULTS + k]
                             )
-                            ck = subfault_forward_contrib_from_fft_gpu(params_k, Gss_f_list_gpu[k], Gds_f_list_gpu[k], cp)
+                            ck = (_fast.contrib(k, params_k) if Gss_f_list_gpu is None else
+                                  subfault_forward_contrib_from_fft_gpu(params_k, Gss_f_list_gpu[k], Gds_f_list_gpu[k], cp))
                             contribs_gpu.append(ck)
-                        d_syn_gpu = cp.sum(cp.stack(contribs_gpu, axis=0), axis=0)
+                        d_syn_gpu = cp.sum(cp.stack(contribs_gpu, axis=0), axis=0, dtype=cp.float64)
+                        if _fast is not None:
+                            contribs_gpu = [cp.ascontiguousarray(c, dtype=_fast.rt).reshape(-1) for c in contribs_gpu]
+                            d_syn_gpu = cp.array(d_syn_gpu, dtype=_fast.rt, order='C').reshape(-1)
+                        d_syn_f = d_syn_gpu
                     else:
                         contribs = compute_per_subfault_contribs(x, G_matrix, Gss_f_list, Gds_f_list, subfault_distances)
                         d_syn = np.sum(contribs, axis=0)
