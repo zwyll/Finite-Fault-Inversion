@@ -217,6 +217,8 @@ FAST_GPU_MOVE = False         # fast GPU proposal evaluation (_FastGPUMove); L1/
 FAST_GPU_DTYPE = 'float64'    # 'float64' = the engine's arithmetic; 'float32' = single-precision spectra and traces
 FAST_CPU_MOVE = False         # fast CPU proposal evaluation (_FastCPUMove), used when the GPU path is off
 FAST_CPU_THREADS = 1          # Python threads over the traces for FAST_CPU_MOVE
+FAST_T0_CALIBRATION = True    # with a fast move path: T0 calibration trial moves go through it (not the CPU forward + filter)
+PREFILTER_THREADS = 1         # threads over the Green's-function columns in the start-up filter (same numbers for any count)
 
 # One-shot spectral/wavelet bands summary guards (must be False to enable printing once)
 _spectral_summary_printed = False
@@ -548,11 +550,18 @@ def prefilter_green_functions(G_matrix):
     b, a = butter(FILTER_ORDER, Wn, btype='lowpass')
     n_traces = N_STATIONS * N_COMPONENTS
     G_filt = np.zeros_like(G_matrix)
-    for col_idx in range(G_matrix.shape[1]):
+    def _filter_column(col_idx):
         for i in range(n_traces):
             s = i * N_POINTS
             e = (i + 1) * N_POINTS
             G_filt[s:e, col_idx] = filtfilt(b, a, G_matrix[s:e, col_idx])
+    if PREFILTER_THREADS > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(int(PREFILTER_THREADS)) as pool:
+            list(pool.map(_filter_column, range(G_matrix.shape[1])))
+    else:
+        for col_idx in range(G_matrix.shape[1]):
+            _filter_column(col_idx)
     print("Green's functions filtered.")
     return G_filt
 
@@ -1459,32 +1468,38 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
                                   step_slip=0.10, step_rake=10.0,
                                   step_t1=0.20, step_t2=0.20, step_rup_vel=0.10,
                                   target_uphill_accept=0.25,
-                                  Gss_f_list=None, Gds_f_list=None, static_gnss=None):
+                                  Gss_f_list=None, Gds_f_list=None, static_gnss=None, fast_eval=None):
     """Estimate a good T0 by sampling positive ΔE from random single-parameter proposals.
     We set T0 so that the uphill acceptance probability at ΔE_median equals target_uphill_accept.
     For Metropolis:   p = exp(-ΔE/T)         => T = ΔE / (-ln p)
     For Heat-bath:    p = 1/(1+exp(ΔE/T))    => T = ΔE / ln((1-p)/p)
+    fast_eval(sf, params_eval) -> waveform misfit of the current model with subfault sf replaced (a fast move path):
+    when given, the waveform part of ΔE is fast_eval(proposed) - fast_eval(current parameters of sf), and
+    contribs / d_syn are not used (pass None).
     """
     n_traces = N_STATIONS * N_COMPONENTS
     pos_dEs = []
 
     # Local copies to avoid changing caller state
-    d_syn_curr = d_syn.copy()
-    contribs_local = list(contribs)
+    d_syn_curr = d_syn.copy() if fast_eval is None else None
+    contribs_local = list(contribs) if fast_eval is None else None
+    wave_base_fast = {}  # fast path: waveform misfit with the current parameters of subfault sf, through fast_eval
     d_static_curr = static_gnss_forward(x, static_gnss) if static_gnss is not None else None
     # Recompute the base misfit on the same (CPU) code path used for the proposals below.
     # The caller's f_curr may come from the GPU reduction, which differs from the CPU value
     # by round-off (~1e-13); with that offset every no-op proposal registers a spurious
     # positive dE of one ULP and the median collapses to ~1e-14 (observed 2026-11-06,
     # Hualien run08: T0 = 5e-14 < T_MIN, so the annealing loop never ran).
-    f_base_wave = compute_waveform_misfit(d_obs_f, apply_filter_if_needed(d_syn_curr), trace_rms)
+    # Fast path: the waveform part of dE is a difference of two fast_eval values, so the base holds no waveform term.
+    f_base_wave = (compute_waveform_misfit(d_obs_f, apply_filter_if_needed(d_syn_curr), trace_rms)
+                   if fast_eval is None else 0.0)
     f_base_static = compute_static_gnss_misfit(d_static_curr, static_gnss) if static_gnss is not None else 0.0
     f_base_reg = compute_regularization_terms(x)['total'] if REGULARIZE else 0.0
     f_base = f_base_wave + f_base_static + f_base_reg
-    if abs(f_base - f_curr) > 1e-6 * max(1.0, abs(f_curr)):
+    if fast_eval is None and abs(f_base - f_curr) > 1e-6 * max(1.0, abs(f_curr)):
         print(f"[T0 calibrate] WARNING: CPU base misfit {f_base:.6e} differs from caller's {f_curr:.6e}")
     # Ignore round-off level differences (no-op proposals, e.g. rake/timing changes at zero slip).
-    dE_tol = 1e-9 * max(1.0, abs(f_base))
+    dE_tol = 1e-9 * max(1.0, abs(f_base if fast_eval is None else f_curr))
 
     for _ in range(int(max(1, warmup_moves))):
         sf = rng.integers(0, N_SUBFAULTS)
@@ -1516,17 +1531,26 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
         params_eval = (
             params_k[0], params_k[1], params_k[2], params_k[3], t_eval, params_k[4]
         )
-        if Gss_f_list is not None and Gds_f_list is not None and Gss_f_list[sf] is not None:
-            contrib_new = subfault_forward_contrib_from_fft(params_eval, Gss_f_list[sf], Gds_f_list[sf])
+        if fast_eval is not None:
+            if sf not in wave_base_fast:
+                params_c = [x[base+0], x[base+1], x[base+2], x[base+3], x[4*N_SUBFAULTS + sf]]
+                params_eval_c = (
+                    params_c[0], params_c[1], params_c[2], params_c[3], dist / max(params_c[4], 1e-6), params_c[4]
+                )
+                wave_base_fast[sf] = fast_eval(sf, params_eval_c)
+            f_prop_wave = fast_eval(sf, params_eval) - wave_base_fast[sf]
         else:
-            G_ss_k = G_matrix[:, 2*sf].reshape((n_traces, N_POINTS))
-            G_ds_k = G_matrix[:, 2*sf + 1].reshape((n_traces, N_POINTS))
-            contrib_new = subfault_forward_contrib(sf, params_eval, G_ss_k, G_ds_k)
-        delta = contrib_new - contribs_local[sf]
+            if Gss_f_list is not None and Gds_f_list is not None and Gss_f_list[sf] is not None:
+                contrib_new = subfault_forward_contrib_from_fft(params_eval, Gss_f_list[sf], Gds_f_list[sf])
+            else:
+                G_ss_k = G_matrix[:, 2*sf].reshape((n_traces, N_POINTS))
+                G_ds_k = G_matrix[:, 2*sf + 1].reshape((n_traces, N_POINTS))
+                contrib_new = subfault_forward_contrib(sf, params_eval, G_ss_k, G_ds_k)
+            delta = contrib_new - contribs_local[sf]
 
-        d_syn_prop = d_syn_curr + delta
-        d_syn_prop_f = apply_filter_if_needed(d_syn_prop)
-        f_prop_wave = compute_waveform_misfit(d_obs_f, d_syn_prop_f, trace_rms)
+            d_syn_prop = d_syn_curr + delta
+            d_syn_prop_f = apply_filter_if_needed(d_syn_prop)
+            f_prop_wave = compute_waveform_misfit(d_obs_f, d_syn_prop_f, trace_rms)
         if static_gnss is not None:
             d_static_prop = d_static_curr + static_gnss_delta(sf, x[base+0], x[base+1], params_k[0], params_k[1], static_gnss)
             f_prop_static = compute_static_gnss_misfit(d_static_prop, static_gnss)
@@ -2100,7 +2124,15 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
     if CALIBRATE_T0:
         if rank == 0:
             # Ensure CPU-side arrays for calibration (function operates on CPU)
-            if gpu_enabled:
+            _fast_eval = None
+            if FAST_T0_CALIBRATION and gpu_enabled and _fast is not None:
+                _fast_eval = lambda k, pe: float(_fast.move(k, pe, contribs_gpu[k], d_syn_gpu)[0])
+            elif FAST_T0_CALIBRATION and not gpu_enabled and _fastc is not None:
+                _fast_eval = lambda k, pe: float(_fastc.move(k, pe, contribs[k], d_syn)[0])
+            if _fast_eval is not None:
+                contribs_for_cal = d_syn_for_cal = None
+                print('[T0 calibrate] trial moves evaluated through the fast move path')
+            elif gpu_enabled:
                 contribs_for_cal = compute_per_subfault_contribs(x, G_matrix, Gss_f_list, Gds_f_list, subfault_distances)
                 d_syn_for_cal = np.sum(contribs_for_cal, axis=0)
             else:
@@ -2114,7 +2146,7 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                 step_t1=step_t1, step_t2=step_t2, step_rup_vel=step_rup_vel,
                 target_uphill_accept=TARGET_UPHILL_ACCEPT,
                 Gss_f_list=Gss_f_list, Gds_f_list=Gds_f_list,
-                static_gnss=static_gnss
+                static_gnss=static_gnss, fast_eval=_fast_eval
             )
             print(f"Using calibrated T0={T_cal:.3e} (was {T0:.3e})")
         else:
