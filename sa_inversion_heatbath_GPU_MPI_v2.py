@@ -209,6 +209,10 @@ WARMUP_MOVES = 800             # Number of warm-up proposals to sample for T0 ca
 PRECOMPUTE_G_FFT = True       # Precompute and cache rFFT of G for each subfault (large memory, big speedup)
 FFT_COMPLEX64 = True          # Store cached FFTs as complex64 to save memory (slight precision loss)
 USE_GPU_FORWARD = True        # Keep G, d_obs, d_syn on GPU and do forward on GPU when possible
+FAST_GPU_MOVE = False         # fast GPU proposal evaluation (_FastGPUMove); L1/L2 + correlation (+ amplitude) misfit only
+FAST_GPU_DTYPE = 'float64'    # 'float64' = the engine's arithmetic; 'float32' = single-precision spectra and traces
+FAST_CPU_MOVE = False         # fast CPU proposal evaluation (_FastCPUMove), used when the GPU path is off
+FAST_CPU_THREADS = 1          # Python threads over the traces for FAST_CPU_MOVE
 
 # One-shot spectral/wavelet bands summary guards (must be False to enable printing once)
 _spectral_summary_printed = False
@@ -1542,6 +1546,288 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
     return T0
 
 
+
+class _FastGPUMove:
+    """Fast GPU evaluation of one SA proposal (FAST_GPU_MOVE): the same forward model and misfit as
+    subfault_forward_contrib_from_fft_gpu + compute_time_combined_misfit_gpu (L1/L2 + correlation + amplitude term,
+    per-station RMS normalisation), in about ten kernel launches per move instead of about seventy:
+      * the slip-rate function sampled on the GPU (create_sinusoidal_stf formula) instead of the CPU + upload,
+      * rake, slip and patch smear folded into one spectrum -> one inverse FFT,
+      * the shortest FFT length that still holds the linear convolution over the N_POINTS samples used (N_POINTS + the
+        longest slip-rate function + the patch-smear boxcar), so nothing wraps into the window (the engine uses
+        N_PAD = 2 N_POINTS),
+      * one kernel for the rupture shift, d_syn + new - old, normalisation and the L1/L2 / correlation sums,
+      * one kernel for the amplitude-band powers and one for the final misfit; observed-side terms computed once,
+      * the misfit returned as a device scalar: the engine reads it after its CPU work (GNSS, regularisation).
+    FAST_GPU_DTYPE 'float64' = the engine's arithmetic; 'float32' = single-precision spectra and traces, sums in double."""
+
+    _SRC = r"""
+#include <cupy/complex.cuh>
+extern "C" __global__ void move_stats(const T* x, const T* dsyn, const T* vm, const int ns, const T* cold,
+                                      const T* inv_rms, const int n, const int npad,
+                                      T* cnew, T* prop, T* y, double* out) {
+  const int tr = blockIdx.x; const size_t off = (size_t)tr * n; const size_t offv = (size_t)tr * npad;
+  const double w = inv_rms[tr];
+  double a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    const int j = i - (ns > 0 ? ns : 0);
+    const T c = (j >= 0) ? vm[offv + j] : (T)0; cnew[off + i] = c;
+    double p = (double)dsyn[off + i] + ((double)c - (double)cold[off + i]); prop[off + i] = (T)p;
+    double yy = p * w; y[off + i] = (T)yy; double xx = x[off + i]; double d = xx - yy;
+    a0 += fabs(d); a1 += d * d; a2 += yy; a3 += yy * yy; a4 += xx * yy; }
+  __shared__ double s[5][256];
+  s[0][threadIdx.x] = a0; s[1][threadIdx.x] = a1; s[2][threadIdx.x] = a2; s[3][threadIdx.x] = a3; s[4][threadIdx.x] = a4;
+  __syncthreads();
+  for (int st = blockDim.x / 2; st > 0; st >>= 1) {
+    if (threadIdx.x < st) for (int k = 0; k < 5; k++) s[k][threadIdx.x] += s[k][threadIdx.x + st];
+    __syncthreads(); }
+  if (threadIdx.x == 0) for (int k = 0; k < 5; k++) out[tr * 5 + k] = s[k][0];
+}
+extern "C" __global__ void band_power(const complex<T>* Y, const int nf, const int* lo, const int* hi, const int nbands,
+                                      double* bp) {
+  const int tr = blockIdx.x; __shared__ double s[128];
+  for (int b = 0; b < nbands; b++) {
+    double a = 0;
+    for (int k = lo[b] + threadIdx.x; k < hi[b]; k += blockDim.x) { complex<T> z = Y[(size_t)tr * nf + k];
+      double re = (double)z.real(), im = (double)z.imag(); a += re * re + im * im; }
+    s[threadIdx.x] = a; __syncthreads();
+    for (int st = blockDim.x / 2; st > 0; st >>= 1) { if (threadIdx.x < st) s[threadIdx.x] += s[threadIdx.x + st]; __syncthreads(); }
+    if (threadIdx.x == 0) bp[tr * nbands + b] = s[0];
+    __syncthreads(); }
+}
+extern "C" __global__ void finalize(const double* sm, const double* mx, const double* sx, const double* sxx,
+                                    const double* bp, const double* Po, const int ntr, const int ncomp, const int nbands,
+                                    const int n, const double l1w, const double l2w, const double lw, const double hw,
+                                    const double aw, const double minstd, const double clo, const double chi, double* total) {
+  __shared__ double s[256]; double acc = 0;
+  for (int tr = threadIdx.x; tr < ntr; tr += blockDim.x) {
+    const double* q = sm + tr * 5;
+    const double my = q[2] / n; const double vy = q[3] / n - my * my; const double sy = sqrt(vy > 0 ? vy : 0.0);
+    const double cov = q[4] / n - mx[tr] * my;
+    const bool valid = (sx[tr] >= minstd) && (sy >= minstd);
+    acc += lw * (l1w * q[0] + l2w * q[1]) / (double)n + hw * (valid ? 1.0 - cov / (sx[tr] * sy + 1e-300) : 1.0); }
+  if (aw > 0) {
+    const int nsta = ntr / ncomp;
+    if (nbands > 0) {
+      for (int t = threadIdx.x; t < nsta * nbands; t += blockDim.x) {
+        const int st = t / nbands, b = t % nbands; double ps = 0;
+        for (int c = 0; c < ncomp; c++) ps += bp[(st * ncomp + c) * nbands + b];
+        double r = sqrt(ps / fmax(Po[b * nsta + st], 1e-300)); r = fmin(fmax(r, clo), chi);
+        const double lr = log(r); acc += aw * lr * lr; }
+    } else {
+      for (int st = threadIdx.x; st < nsta; st += blockDim.x) {
+        double ps = 0, po = 0;
+        for (int c = 0; c < ncomp; c++) { ps += sm[(st * ncomp + c) * 5 + 3]; po += sxx[st * ncomp + c]; }
+        double r = sqrt(ps / fmax(po, 1e-300)); r = fmin(fmax(r, clo), chi);
+        const double lr = log(r); acc += aw * lr * lr; } } }
+  s[threadIdx.x] = acc; __syncthreads();
+  for (int st = blockDim.x / 2; st > 0; st >>= 1) { if (threadIdx.x < st) s[threadIdx.x] += s[threadIdx.x + st]; __syncthreads(); }
+  if (threadIdx.x == 0) total[0] = s[0];
+}"""
+
+    @staticmethod
+    def _fast_size(n):
+        while True:
+            m = n
+            for f in (2, 3, 5, 7):
+                while m % f == 0:
+                    m //= f
+            if m == 1:
+                return n
+            n += 1
+
+    def __init__(self, G_matrix_gpu, d_obs_gpu, trace_rms, cp):
+        self.cp = cp
+        self.f32 = (str(FAST_GPU_DTYPE) == 'float32')
+        self.rt, self.ct = (cp.float32, cp.complex64) if self.f32 else (cp.float64, cp.complex128)
+        T = 'float' if self.f32 else 'double'
+        self.ntr = ntr = N_STATIONS * N_COMPONENTS
+        g = globals()
+        rise_max = float(T1_BOUNDS[1]) + float(T2_BOUNDS[1])
+        if g.get('RISE_TIME_MODE', None) == 'slip_scaled':
+            rise_max = max(rise_max, float(g.get('RISE_MAX_S', 0.0)))
+        smear_s = PATCH_SMEAR_KM * 1000.0 / (V_RUP_MIN * 1000.0) if PATCH_SMEAR_KM > 0.0 else 0.0
+        self.npad = min(N_PAD, self._fast_size(N_POINTS + int(math.ceil((rise_max + smear_s) / DT)) + 8))
+        G3 = G_matrix_gpu.reshape(ntr, N_POINTS, 2 * N_SUBFAULTS)
+        self.Gss, self.Gds = [], []
+        for k in range(N_SUBFAULTS):
+            self.Gss.append(cp.fft.rfft(cp.ascontiguousarray(G3[:, :, 2 * k]), n=self.npad, axis=1).astype(self.ct))
+            self.Gds.append(cp.fft.rfft(cp.ascontiguousarray(G3[:, :, 2 * k + 1]), n=self.npad, axis=1).astype(self.ct))
+        rms = cp.asarray(np.asarray(trace_rms, dtype=np.float64))
+        x = d_obs_gpu.reshape(ntr, N_POINTS).astype(cp.float64) / rms[:, None]
+        self.x = x.astype(self.rt)
+        self.mx, self.sx = x.mean(axis=1), cp.sqrt(x.var(axis=1))
+        self.sxx = cp.sum(x * x, axis=1)
+        self.inv = (1.0 / rms).astype(self.rt)
+        self.fk = cp.asarray(np.fft.rfftfreq(self.npad, DT))
+        lo, hi, Po = [], [], []
+        if AMP_MISFIT_WEIGHT > 0.0 and AMP_MISFIT_BANDS_HZ:
+            f_n = np.fft.rfftfreq(N_POINTS, DT)
+            e = [float(v) for v in AMP_MISFIT_BANDS_HZ]
+            X = cp.fft.rfft(x, axis=-1)
+            for a, b in zip(e[:-1], e[1:]):
+                idx = np.flatnonzero((f_n >= a) & (f_n < b))
+                if idx.size == 0 or np.any(np.diff(idx) != 1):
+                    raise ValueError(f'amplitude band {a}-{b} Hz: no contiguous bins')
+                lo.append(int(idx[0])); hi.append(int(idx[-1]) + 1)
+                Po.append(cp.sum(cp.abs(X[:, lo[-1]:hi[-1]]) ** 2, axis=1).reshape(-1, N_COMPONENTS).sum(axis=1))
+        self.nbands = len(lo)
+        self.lo = cp.asarray(np.array(lo or [0], np.int32)); self.hi = cp.asarray(np.array(hi or [0], np.int32))
+        self.Po = cp.stack(Po).ravel() if Po else cp.zeros(1)
+        self.stf_k = cp.ElementwiseKernel(
+            'int32 n1, int32 n2, float64 T1, float64 T2, float64 dt', 'float64 out',
+            '''double t = i * dt; double tt = T1 + T2;
+               if (i < n1) out = (1.0 - cos(M_PI * t / T1)) / tt;
+               else if (i < n1 + n2) out = (1.0 + cos(M_PI * (T1 - t) / T2)) / tt; else out = 0.0;''',
+            'fast_stf')
+        cs, fs = ('complex64', 'float32') if self.f32 else ('complex128', 'float64')
+        self.comb = cp.ElementwiseKernel(
+            f'{cs} gss, {cs} gds, complex128 c, float64 fk, float64 S, float64 Tsm, float64 cr, float64 sr', f'{cs} o',
+            f'''double xx = fk * Tsm; double sc = (xx == 0.0) ? 1.0 : sin(M_PI * xx) / (M_PI * xx);
+                complex<double> cc = c * (S * sc);
+                o = (gss * ({'float' if self.f32 else 'double'})cr + gds * ({'float' if self.f32 else 'double'})sr)
+                    * {cs.replace('complex64', 'complex<float>').replace('complex128', 'complex<double>')}(cc);''',
+            f'fast_comb_{fs}')
+        mod = cp.RawModule(code=self._SRC.replace('T*', f'{T}*').replace('(T)', f'({T})').replace('complex<T>', f'complex<{T}>')
+                           .replace('const T c', f'const {T} c'))
+        self.k_stats, self.k_bp, self.k_fin = (mod.get_function(n) for n in ('move_stats', 'band_power', 'finalize'))
+        self.stf = cp.empty(N_POINTS, cp.float64)
+        self.y = cp.empty((ntr, N_POINTS), self.rt)
+        self.sums = cp.empty((ntr, 5), cp.float64)
+        self.bp = cp.empty((ntr, max(self.nbands, 1)), cp.float64)
+        self.total = cp.empty(1, cp.float64)
+        self.clip = (float(AMP_MISFIT_CLIP), 1.0 / float(AMP_MISFIT_CLIP))
+        self.nf = N_POINTS // 2 + 1
+
+    def move(self, sf, params, old, d_syn):
+        """Return (waveform misfit as a device scalar, new contribution (flat), proposed synthetic (flat))."""
+        cp, ntr, N = self.cp, self.ntr, N_POINTS
+        S, rake_deg, T1, T2, t_rup = params[:5]
+        v_rup = params[5] if len(params) > 5 else None
+        T1 = max(float(T1), DT); T2 = max(float(T2), DT)
+        n1, n2 = int(round(T1 / DT)), int(round(T2 / DT))
+        if n1 + n2 <= 0 or n1 + n2 > N:
+            self.stf.fill(0.0)
+        else:
+            self.stf_k(np.int32(n1), np.int32(n2), T1, T2, DT, self.stf)
+        c = cp.fft.rfft(self.stf, n=self.npad)
+        Tsm = PATCH_SMEAR_KM * 1000.0 / max(float(v_rup), 1e-6) if (PATCH_SMEAR_KM > 0.0 and v_rup is not None) else 0.0
+        r = math.radians(float(rake_deg))
+        spec = self.comb(self.Gss[sf], self.Gds[sf], c, self.fk, float(S), Tsm, math.cos(r), math.sin(r))
+        vm = cp.fft.irfft(spec, n=self.npad, axis=1)
+        if vm.dtype != self.rt:
+            vm = vm.astype(self.rt)
+        ns = int(round(float(t_rup) / DT))
+        new = cp.empty((ntr, N), self.rt); prop = cp.empty(ntr * N, self.rt)
+        self.k_stats((ntr,), (256,), (self.x, d_syn, vm, np.int32(ns), old, self.inv, np.int32(N), np.int32(self.npad),
+                                      new, prop, self.y, self.sums))
+        if self.nbands:
+            Y = cp.fft.rfft(self.y, axis=-1)
+            self.k_bp((ntr,), (128,), (Y, np.int32(self.nf), self.lo, self.hi, np.int32(self.nbands), self.bp))
+        self.k_fin((1,), (256,), (self.sums, self.mx, self.sx, self.sxx, self.bp, self.Po, np.int32(ntr), np.int32(N_COMPONENTS),
+                                  np.int32(self.nbands), np.int32(N), float(WAVELET_L1_WEIGHT), float(WAVELET_L2_WEIGHT),
+                                  float(WAVELET_LOW_GROUP_WEIGHT), float(WAVELET_HIGH_GROUP_WEIGHT),
+                                  float(AMP_MISFIT_WEIGHT), float(FREQ_GROUP_MIN_STD), self.clip[0], self.clip[1], self.total))
+        return self.total[0], new.reshape(-1), prop
+
+
+
+
+class _FastCPUMove:
+    """CPU counterpart of _FastGPUMove (FAST_CPU_MOVE): same forward model and misfit, shortest safe FFT length, the
+    observed-side terms computed once; the traces are split over FAST_CPU_THREADS Python threads (numpy and scipy.fft
+    release the GIL on large arrays). Double precision; the synthetics are NOT re-filtered (unlike the engine's CPU
+    path, whose per-move apply_filter_if_needed band-passes them a second time)."""
+
+    def __init__(self, G_matrix, d_obs, trace_rms, threads):
+        import scipy.fft as sfft
+        from concurrent.futures import ThreadPoolExecutor
+        self.sfft = sfft
+        self.ntr = ntr = N_STATIONS * N_COMPONENTS
+        g = globals()
+        rise_max = float(T1_BOUNDS[1]) + float(T2_BOUNDS[1])
+        if g.get('RISE_TIME_MODE', None) == 'slip_scaled':
+            rise_max = max(rise_max, float(g.get('RISE_MAX_S', 0.0)))
+        smear_s = PATCH_SMEAR_KM * 1000.0 / (V_RUP_MIN * 1000.0) if PATCH_SMEAR_KM > 0.0 else 0.0
+        self.npad = min(N_PAD, _FastGPUMove._fast_size(N_POINTS + int(math.ceil((rise_max + smear_s) / DT)) + 8))
+        G3 = np.asarray(G_matrix).reshape(ntr, N_POINTS, 2 * N_SUBFAULTS)
+        self.Gss = [sfft.rfft(G3[:, :, 2 * k], n=self.npad, axis=1, workers=threads) for k in range(N_SUBFAULTS)]
+        self.Gds = [sfft.rfft(G3[:, :, 2 * k + 1], n=self.npad, axis=1, workers=threads) for k in range(N_SUBFAULTS)]
+        rms = np.asarray(trace_rms, dtype=np.float64)
+        self.x = np.asarray(d_obs, dtype=np.float64).reshape(ntr, N_POINTS) / rms[:, None]
+        self.mx, self.sx = self.x.mean(axis=1), np.sqrt(self.x.var(axis=1))
+        self.sxx = np.sum(self.x * self.x, axis=1)
+        self.inv = 1.0 / rms
+        self.fk = np.fft.rfftfreq(self.npad, DT)
+        self.bands, self.Po = [], []
+        if AMP_MISFIT_WEIGHT > 0.0 and AMP_MISFIT_BANDS_HZ:
+            f_n = np.fft.rfftfreq(N_POINTS, DT)
+            e = [float(v) for v in AMP_MISFIT_BANDS_HZ]
+            X = sfft.rfft(self.x, axis=-1, workers=threads)
+            for a, b in zip(e[:-1], e[1:]):
+                idx = np.flatnonzero((f_n >= a) & (f_n < b))
+                self.bands.append((int(idx[0]), int(idx[-1]) + 1))
+                self.Po.append(np.sum(np.abs(X[:, self.bands[-1][0]:self.bands[-1][1]]) ** 2, axis=1).reshape(-1, N_COMPONENTS).sum(axis=1))
+        self.parts = np.array_split(np.arange(ntr), max(int(threads), 1))
+        self.pool = ThreadPoolExecutor(int(threads)) if int(threads) > 1 else None
+
+    def _part(self, rows, sf, c, cr, sr, ns, old, d_syn, new, prop, sums, bp):
+        sl = slice(int(rows[0]), int(rows[-1]) + 1)
+        N = N_POINTS
+        vm = self.sfft.irfft((self.Gss[sf][sl] * cr + self.Gds[sf][sl] * sr) * c, n=self.npad, axis=1)
+        nw = new[sl]
+        if ns <= 0:
+            nw[:] = vm[:, :N]
+        else:
+            nw[:, :min(ns, N)] = 0.0
+            if ns < N:
+                nw[:, ns:] = vm[:, :N - ns]
+        p = prop[sl]
+        np.subtract(nw, old[sl], out=p); p += d_syn[sl]
+        y = p * self.inv[sl, None]
+        d = self.x[sl] - y
+        sums[sl, 0] = np.abs(d).sum(axis=1); sums[sl, 1] = np.einsum('ij,ij->i', d, d)
+        sums[sl, 2] = y.sum(axis=1); sums[sl, 3] = np.einsum('ij,ij->i', y, y); sums[sl, 4] = np.einsum('ij,ij->i', self.x[sl], y)
+        if self.bands:
+            Y = self.sfft.rfft(y, axis=1)
+            for b, (lo, hi) in enumerate(self.bands):
+                z = Y[:, lo:hi]; bp[sl, b] = np.einsum('ij,ij->i', z.real, z.real) + np.einsum('ij,ij->i', z.imag, z.imag)
+
+    def move(self, sf, params, old, d_syn):
+        ntr, N = self.ntr, N_POINTS
+        S, rake_deg, T1, T2, t_rup = params[:5]
+        v_rup = params[5] if len(params) > 5 else None
+        c = np.fft.rfft(create_sinusoidal_stf(1.0, T1, T2, DT, N), n=self.npad) * float(S)
+        if PATCH_SMEAR_KM > 0.0 and v_rup is not None:
+            c = c * np.sinc(self.fk * (PATCH_SMEAR_KM * 1000.0 / max(float(v_rup), 1e-6)))
+        r = math.radians(float(rake_deg))
+        ns = int(round(float(t_rup) / DT))
+        new = np.empty((ntr, N)); prop = np.empty((ntr, N)); sums = np.empty((ntr, 5)); bp = np.empty((ntr, max(len(self.bands), 1)))
+        o2, d2 = old.reshape(ntr, N), d_syn.reshape(ntr, N)
+        args = (sf, c, math.cos(r), math.sin(r), ns, o2, d2, new, prop, sums, bp)
+        if self.pool is None:
+            self._part(self.parts[0], *args)
+        else:
+            list(self.pool.map(lambda rows: self._part(rows, *args), self.parts))
+        my = sums[:, 2] / N; sy = np.sqrt(np.maximum(sums[:, 3] / N - my * my, 0.0)); cov = sums[:, 4] / N - self.mx * my
+        valid = (self.sx >= FREQ_GROUP_MIN_STD) & (sy >= FREQ_GROUP_MIN_STD)
+        high = np.sum(np.where(valid, 1.0 - cov / (self.sx * sy + 1e-300), 1.0))
+        low = np.sum(WAVELET_L1_WEIGHT * sums[:, 0] + WAVELET_L2_WEIGHT * sums[:, 1]) / float(N)
+        amp = 0.0
+        if AMP_MISFIT_WEIGHT > 0.0:
+            lo_c, hi_c = float(AMP_MISFIT_CLIP), 1.0 / float(AMP_MISFIT_CLIP)
+            if self.bands:
+                for b, Po in enumerate(self.Po):
+                    Ps = bp[:, b].reshape(-1, N_COMPONENTS).sum(axis=1)
+                    lr = np.log(np.clip(np.sqrt(Ps / np.maximum(Po, 1e-300)), lo_c, hi_c)); amp += float(np.sum(lr * lr))
+            else:
+                ss = sums[:, 3].reshape(-1, N_COMPONENTS).sum(axis=1); so = self.sxx.reshape(-1, N_COMPONENTS).sum(axis=1)
+                lr = np.log(np.clip(np.sqrt(ss / np.maximum(so, 1e-300)), lo_c, hi_c)); amp = float(np.sum(lr * lr))
+        total = WAVELET_LOW_GROUP_WEIGHT * low + WAVELET_HIGH_GROUP_WEIGHT * high + AMP_MISFIT_WEIGHT * amp
+        return float(total), new.reshape(-1), prop.reshape(-1)
+
+
+
 def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip=0.0, static_gnss=None):
     """
     Run Simulated Annealing with optional Replica Exchange Parallel Tempering.
@@ -1661,6 +1947,8 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                 print(f"WARNING: failed to precompute G FFTs, falling back to on-the-fly FFTs: {_e}")
                 Gss_f_list = Gds_f_list = None
 
+    _fast = None
+    _fastc = None
     if gpu_enabled:
         n_tr = N_STATIONS * N_COMPONENTS
         contribs_gpu = []
@@ -1679,10 +1967,26 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
         obs_flat_gpu = cp.empty(n_tr * N_POINTS_USED, dtype=cp.float64)
         syn_flat_gpu = cp.empty_like(obs_flat_gpu)
         tr_rms_gpu = cp.asarray(trace_rms)
+        if (FAST_GPU_MOVE and USE_L1L2_CORR_TIME_MISFIT and not USE_WAVELET_MISFIT and not USE_SPECTRAL_GROUP_MISFIT
+                and not USE_ENVELOPE_CORRELATION_TIME and NORMALIZE_TRACES and N_POINTS_USED == N_POINTS):
+            _fast = _FastGPUMove(G_matrix_gpu, d_obs_gpu, trace_rms, cp)
+            if _fast.f32:
+                contribs_gpu = [c.astype(cp.float32) for c in contribs_gpu]
+                d_syn_gpu = d_syn_gpu.astype(cp.float32)
+                d_syn_f = d_syn_gpu
+            print(f"[GPU] fast move enabled ({FAST_GPU_DTYPE}, FFT length {_fast.npad} instead of {N_PAD})")
+        elif FAST_GPU_MOVE:
+            print("[GPU] FAST_GPU_MOVE requested but the misfit settings are not supported; using the standard path")
     else:
         contribs = compute_per_subfault_contribs(x, G_matrix, Gss_f_list, Gds_f_list, subfault_distances)
         d_syn = np.sum(contribs, axis=0)
         d_syn_f = apply_filter_if_needed(d_syn)
+        _fastc = None
+        if (FAST_CPU_MOVE and USE_L1L2_CORR_TIME_MISFIT and not USE_WAVELET_MISFIT and not USE_SPECTRAL_GROUP_MISFIT
+                and not USE_ENVELOPE_CORRELATION_TIME and NORMALIZE_TRACES and N_POINTS_USED == N_POINTS):
+            _fastc = _FastCPUMove(G_matrix, d_obs_f, trace_rms, FAST_CPU_THREADS)
+            d_syn_f = d_syn.copy()
+            print(f"[CPU] fast move enabled ({FAST_CPU_THREADS} threads, FFT length {_fastc.npad} instead of {N_PAD})")
     # Initial misfit (waveform) and regularization
     if gpu_enabled and USE_WAVELET_MISFIT and isinstance(WAVELET_TYPE, str) and WAVELET_TYPE.lower() in ("myw", "meyer-yamada", "meyer_yamada") and USE_GPU_MYW_ACCEL:
         # Vectorized packing & normalization
@@ -1899,7 +2203,9 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
             )
 
             # Compute delta contribution for this subfault
-            if gpu_enabled:
+            if gpu_enabled and _fast is not None:
+                f_prop_wave, contrib_new_gpu, d_syn_prop_gpu = _fast.move(sf, params_eval, contribs_gpu[sf], d_syn_gpu)
+            elif gpu_enabled:
                 contrib_new_gpu = subfault_forward_contrib_from_fft_gpu(params_eval, Gss_f_list_gpu[sf], Gds_f_list_gpu[sf], cp)
                 contrib_old_gpu = contribs_gpu[sf]
                 delta_gpu = contrib_new_gpu - contrib_old_gpu
@@ -1962,6 +2268,9 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                     # Fallback to CPU for misfit modes without GPU path
                     d_syn_prop = cp.asnumpy(d_syn_prop_gpu)
                     f_prop_wave = compute_waveform_misfit(d_obs_f, d_syn_prop, trace_rms)
+            elif _fastc is not None:
+                f_prop_wave, contrib_new, d_syn_prop = _fastc.move(sf, params_eval, contribs[sf], d_syn)
+                d_syn_prop_f = d_syn_prop
             else:
                 if Gss_f_list is not None and Gds_f_list is not None and Gss_f_list[sf] is not None:
                     contrib_new = subfault_forward_contrib_from_fft(params_eval, Gss_f_list[sf], Gds_f_list[sf])
@@ -1990,9 +2299,9 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                 x_prop[base+3] = params_k[3]
                 x_prop[4*N_SUBFAULTS + sf] = params_k[4]
                 reg_prop = compute_regularization_terms(x_prop)
-                f_prop = f_prop_wave + f_prop_static + reg_prop['total']
+                f_prop = float(f_prop_wave) + f_prop_static + reg_prop['total']
             else:
-                f_prop = f_prop_wave + f_prop_static
+                f_prop = float(f_prop_wave) + f_prop_static
             dE = f_prop - f_curr
 
             # Acceptance
