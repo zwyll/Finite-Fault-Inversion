@@ -218,6 +218,7 @@ FAST_GPU_DTYPE = 'float64'    # 'float64' = the engine's arithmetic; 'float32' =
 FAST_GPU_LAZY = True          # FAST_GPU_MOVE: closed-form source spectrum, stored FFT plans, arrays written only on acceptance
 FAST_GPU_BATCH = 1            # FAST_GPU_LAZY: proposals per kernel launch (1 = one at a time); same chain and results for any value
 FAST_GPU_BATCH_CPU = 1        # FAST_GPU_BATCH: proposals whose GNSS and regularisation terms are computed while the device works
+FAST_CPU_NATIVE = False       # FAST_GPU_LAZY: proposals, GNSS and regularisation terms and decisions in compiled code (needs a C compiler); same results
 FAST_CPU_MOVE = False         # fast CPU proposal evaluation (_FastCPUMove), used when the GPU path is off
 FAST_CPU_THREADS = 1          # Python threads over the traces for FAST_CPU_MOVE
 FAST_T0_CALIBRATION = True    # with a fast move path: T0 calibration trial moves go through it (not the CPU forward + filter)
@@ -2148,6 +2149,11 @@ extern "C" __global__ void fin_b(const double* sm0, const double* mx, const doub
         """Launch the misfits of the proposals cands[j] = (subfault, ..., params at index 2) against the current
         state; returns the device array of K misfits (read it once with .get()). Fewer than K proposals: the last
         one fills the batch."""
+        self.fill(cands)
+        return self.launch(d_syn)
+
+    def fill(self, cands):
+        """The rows of kernel parameters of the proposals, in self.host."""
         a = self.host; k = -1
         for k, cd in enumerate(cands):
             p = cd[2]
@@ -2157,8 +2163,11 @@ extern "C" __global__ void fin_b(const double* sm0, const double* mx, const doub
                     self._psm / max(float(v), 1e-6) if (self._psm > 0.0 and v is not None) else 0.0, math.cos(r), math.sin(r))
         if k + 1 < self.K:
             a[k + 1:] = a[k]
+
+    def launch(self, d_syn):
+        """Launch the misfits of the proposals whose rows are in self.host."""
         fm = self.fm
-        self.fp.set(a)
+        self.fp.set(self.host)
         self.k_cc(self.fp, self._i_npad, self._i_nfp, self._i_n, DT, self.ccb)
         self.k_comb(self._grid, (256,), (self.Gss3, self.Gds3, self.ccb, self.fp, self._i_ntr, self._i_nfp, self._tot, self.spec))
         self.plan_inv.fft(self.spec, self.vm, self._inv_dir)
@@ -2174,6 +2183,670 @@ extern "C" __global__ void fin_b(const double* sm0, const double* mx, const doub
         """Apply proposal j of the last batch: old <- its contribution, d_syn <- d_syn + new - old (in place)."""
         fm = self.fm
         fm.k_commit((fm.ntr,), (512,), (self.vmv[j], np.int32(int(self.host[j, 2])), self._i_n, self._i_npad, old, d_syn))
+
+
+class _FastNative:
+    """FAST_CPU_NATIVE: the per-move work of the processor in compiled code instead of Python, for the batched fast
+    GPU move (_FastGPUBatch, any K >= 1). Three calls per batch of proposals:
+      gen(kb)     the next kb proposals of the chain from the current state (subfault draw, 'asa' steps, rise pair,
+                  the acceptance draw of each), the row of kernel parameters of each, and the state of the
+                  random-number generator after each;
+      terms(kb)   the static GNSS misfit and the regularisation terms of each proposal (called between the kernel
+                  launches and the read, so it runs while the device works);
+      decide(kb)  the heat-bath decisions in order, up to the first accepted proposal, which is applied to the
+                  model, the GNSS prediction, the regularisation terms and the best model.
+    Python keeps the kernel launches, the read and the commit kernel.
+    The compiled code repeats the arithmetic of the Python lines operation for operation: numpy's PCG64 generator and
+    its bounded integers, the same libm calls (pow, cos, sin, exp), numpy's pairwise summation, and the dot products
+    through the BLAS routine numpy itself calls. Floating-point contraction is off. A self-test at start compares
+    proposals, kernel rows, GNSS and regularisation terms and decisions with the engine's Python functions bit for
+    bit; if the library cannot be built or any value differs, the engine says so and keeps the Python path.
+    The C source is compiled once with the C compiler (CC or gcc) into the run directory."""
+
+    _FIELDS = [
+        ('long', 'N'), ('long', 'K'), ('long', 'NP'),
+        ('double*', 'x'), ('double*', 'xbest'), ('double*', 'host'), ('double*', 'vals'),
+        ('long', 'move_all'), ('long', 'nallowed'), ('long*', 'allowed'),
+        ('double*', 'slip_lo'), ('double*', 'slip_hi'), ('double*', 'rake_lo'), ('double*', 'rake_hi'),
+        ('double', 't1lo'), ('double', 't1hi'), ('double', 't2lo'), ('double', 't2hi'), ('double', 'vlo'), ('double', 'vhi'),
+        ('double*', 'dist'),
+        ('long', 'rise_scaled'), ('double', 'rise_scale'), ('double', 'rise_min'), ('double', 'rise_max'),
+        ('double', 'DT'), ('double', 'psm'),
+        ('long', 'have_gnss'), ('long', 'nobs'), ('double*', 'Gss'), ('double*', 'Gds'), ('double*', 'dobs'), ('double*', 'w'),
+        ('double', 'gnorm'), ('double', 'gweight'), ('double*', 'dstat'), ('double*', 'dstat_c'), ('double', 'f_static'),
+        ('long', 'regularize'), ('long', 'reg_mode'), ('long', 'normalize'),
+        ('long', 'npair'), ('long*', 'gi'), ('long*', 'gj'), ('double*', 'gmiss'), ('long', 'gmiss_num'),
+        ('long', 'ntrip'), ('long*', 'ta'), ('long*', 'tb'), ('long*', 'tc'), ('long', 'second_order'),
+        ('long', 'nrows'), ('long', 'ncols'),
+        ('double', 'slip_ref'), ('double', 'rup_ref'), ('double', 'lam_slip'), ('double', 'lam_rup'),
+        ('long', 'use_moment'), ('long', 'moment_mode'), ('long', 'mom_copy'), ('double*', 'mu_area'), ('double', 'rig_area'),
+        ('double', 'moment_target'), ('double', 'lam_moment'),
+        ('void*', 'ddot'), ('long', 'ddot_mode'),
+        ('double', 'f_curr'), ('double', 'f_best'), ('double', 'T'), ('double', 'tau'),
+        ('double', 'reg_slip'), ('double', 'reg_rup'), ('double', 'reg_moment'), ('double', 'reg_total'),
+        ('long', 'accepted'), ('long', 'up_prop'), ('long', 'up_acc'), ('long', 'down_prop'), ('long', 'down_acc'),
+        ('long', 'best_changed'),
+        ('uint64_t', 's_hi'), ('uint64_t', 's_lo'), ('uint64_t', 'i_hi'), ('uint64_t', 'i_lo'), ('long', 'has32'), ('uint64_t', 'u32'),
+        ('long*', 'c_sf'), ('long*', 'c_which'), ('double*', 'c_par'), ('double*', 'c_u'), ('uint64_t*', 'c_rng'),
+        ('double*', 'c_fstat'), ('long*', 'c_gn'), ('double*', 'c_reg'),
+        ('double*', 'wx'), ('double*', 'wr'), ('double*', 'wt'), ('double*', 'wp'),
+    ]
+
+    _CSRC = r"""
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+typedef unsigned __int128 u128;
+typedef struct {
+@FIELDS@
+} ctx_t;
+typedef double (*ddot64_t)(long, const double*, long, const double*, long);
+typedef double (*ddot32_t)(int, const double*, int, const double*, int);
+
+/* ---- numpy.random.PCG64 (128-bit LCG, XSL-RR output), Generator.random and Generator.integers ---- */
+#define PCG_MULT ((((u128)2549297995355413924ULL) << 64) | (u128)4865540595714422341ULL)
+static inline uint64_t next64(ctx_t *c) {
+  u128 s = (((u128)c->s_hi) << 64) | (u128)c->s_lo; const u128 inc = (((u128)c->i_hi) << 64) | (u128)c->i_lo;
+  s = s * PCG_MULT + inc;
+  c->s_hi = (uint64_t)(s >> 64); c->s_lo = (uint64_t)s;
+  const uint64_t v = c->s_hi ^ c->s_lo; const unsigned rot = (unsigned)(c->s_hi >> 58);
+  return (v >> rot) | (v << ((-rot) & 63));
+}
+static inline uint32_t next32(ctx_t *c) {
+  if (c->has32) { c->has32 = 0; return (uint32_t)c->u32; }
+  const uint64_t n = next64(c);
+  c->has32 = 1; c->u32 = (uint64_t)(uint32_t)(n >> 32);
+  return (uint32_t)(n & 0xffffffffULL);
+}
+static inline double nextd(ctx_t *c) { return (double)(next64(c) >> 11) * (1.0 / 9007199254740992.0); }
+static inline long bounded(ctx_t *c, long n) {            /* Generator.integers(0, n), 1 <= n < 2^32 (Lemire) */
+  const uint32_t rng = (uint32_t)(n - 1);
+  if (rng == 0) return 0;
+  const uint32_t rng_excl = rng + 1u;
+  uint64_t m = (uint64_t)next32(c) * rng_excl; uint32_t left = (uint32_t)(m & 0xffffffffULL);
+  if (left < rng_excl) {
+    const uint32_t thr = (UINT32_MAX - rng) % rng_excl;
+    while (left < thr) { m = (uint64_t)next32(c) * rng_excl; left = (uint32_t)(m & 0xffffffffULL); }
+  }
+  return (long)(m >> 32);
+}
+static inline double pymax(double a, double b) { return (b > a) ? b : a; }      /* Python max(a, b) */
+static inline double pymin(double a, double b) { return (b < a) ? b : a; }      /* Python min(a, b) */
+
+/* _propose_asa */
+static double asa(ctx_t *c, double val, double lo, double hi) {
+  const double span = hi - lo;
+  if (span <= 0.0) return pymin(pymax(val, lo), hi);
+  const double tau = c->tau; double cand = val;
+  for (int it = 0; it < 1000; it++) {
+    const double u = nextd(c);
+    const double y = copysign(tau * (pow(1.0 + 1.0 / tau, fabs(2.0 * u - 1.0)) - 1.0), u - 0.5);
+    cand = val + y * span;
+    if (lo <= cand && cand <= hi) return cand;
+  }
+  return pymin(pymax(cand, lo), hi);
+}
+
+/* the next kb proposals of the chain from the current state, and their kernel rows */
+long fn_gen(ctx_t *c, long kb) {
+  const long N = c->N, NP = c->NP; const double *x = c->x; const double DT = c->DT;
+  for (long j = 0; j < kb; j++) {
+    const long sf = bounded(c, N);
+    long wl[5], nw;
+    if (c->move_all) { nw = c->nallowed; for (long i = 0; i < nw; i++) wl[i] = c->allowed[i]; }
+    else { nw = 1; wl[0] = c->allowed[bounded(c, c->nallowed)]; }
+    double p[5] = { x[4 * sf], x[4 * sf + 1], x[4 * sf + 2], x[4 * sf + 3], x[4 * N + sf] };
+    long wmin = wl[0];
+    for (long i = 0; i < nw; i++) {
+      const long w = wl[i]; if (w < wmin) wmin = w;
+      if (w == 0) p[0] = asa(c, p[0], c->slip_lo[sf], c->slip_hi[sf]);
+      else if (w == 1) p[1] = asa(c, p[1], c->rake_lo[sf], c->rake_hi[sf]);
+      else if (w == 2) p[2] = asa(c, p[2], c->t1lo, c->t1hi);
+      else if (w == 3) p[3] = asa(c, p[3], c->t2lo, c->t2hi);
+      else if (w == 4) { const double vc = pymax(p[4], 1e-6); p[4] = asa(c, vc, c->vlo, c->vhi); }
+    }
+    const double te = c->dist[sf] / pymax(p[4], 1e-6);
+    double r1 = p[2], r2 = p[3];
+    if (c->rise_scaled) {                                                      /* _rise_pair */
+      const double T = pymin(pymax(c->rise_scale * pow(pymax(p[0], 0.0), 0.5), c->rise_min), c->rise_max);
+      r1 = 0.5 * T; r2 = 0.5 * T;
+    }
+    const double u = nextd(c);
+    c->c_sf[j] = sf; c->c_which[j] = wmin; c->c_u[j] = u;
+    for (int i = 0; i < 5; i++) c->c_par[5 * j + i] = p[i];
+    c->c_rng[4 * j] = c->s_hi; c->c_rng[4 * j + 1] = c->s_lo; c->c_rng[4 * j + 2] = (uint64_t)c->has32; c->c_rng[4 * j + 3] = c->u32;
+    double *a = c->host + j * NP;                                              /* _FastGPUBatch.fill */
+    const double T1 = pymax(r1, DT), T2 = pymax(r2, DT), rr = p[1] * (M_PI / 180.0);
+    a[0] = rint(T1 / DT); a[1] = rint(T2 / DT); a[2] = rint(te / DT); a[3] = (double)sf; a[4] = T1; a[5] = T2; a[6] = p[0];
+    a[7] = (c->psm > 0.0) ? c->psm / pymax(p[4], 1e-6) : 0.0; a[8] = cos(rr); a[9] = sin(rr);
+  }
+  for (long j = kb; j < c->K; j++) memcpy(c->host + j * NP, c->host + (kb - 1) * NP, (size_t)NP * sizeof(double));
+  return kb;
+}
+
+/* numpy's pairwise summation (np.sum of a 1-D array or of a contiguous array of any shape) */
+static double psum(const double *a, long n, long st) {
+  if (n < 8) { double r = 0.0; for (long i = 0; i < n; i++) r += a[i * st]; return r; }
+  if (n <= 128) {
+    double r[8], res; long i;
+    for (i = 0; i < 8; i++) r[i] = a[i * st];
+    for (i = 8; i < n - (n % 8); i += 8) {
+      r[0] += a[(i + 0) * st]; r[1] += a[(i + 1) * st]; r[2] += a[(i + 2) * st]; r[3] += a[(i + 3) * st];
+      r[4] += a[(i + 4) * st]; r[5] += a[(i + 5) * st]; r[6] += a[(i + 6) * st]; r[7] += a[(i + 7) * st]; }
+    res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+    for (; i < n; i++) res += a[i * st];
+    return res;
+  }
+  long n2 = n / 2; n2 -= n2 % 8;
+  return psum(a, n2, st) + psum(a + n2 * st, n - n2, st);
+}
+static double dotp(ctx_t *c, long n, const double *a, long ia, const double *b, long ib) {      /* np.dot */
+  if (c->ddot_mode == 1) return ((ddot64_t)c->ddot)(n, a, ia, b, ib);
+  if (c->ddot_mode == 2) return ((ddot32_t)c->ddot)((int)n, a, (int)ia, b, (int)ib);
+  double s = 0.0; for (long i = 0; i < n; i++) s += a[i * ia] * b[i * ib]; return s;
+}
+
+/* _smoothness_penalty(_graph): v with stride st; slip = zero-slip boundary, else rupture velocity */
+static void smooth(ctx_t *c, const double *v, long st, int slip, double *sum_sq, long *num) {
+  double *t = c->wt; double s = 0.0; long n = 0;
+  if (c->reg_mode == 1) {
+    const long np_ = c->npair;
+    for (long k = 0; k < np_; k++) t[k] = v[c->gi[k] * st] - v[c->gj[k] * st];
+    s = dotp(c, np_, t, 1, t, 1); n = np_;
+    if (slip) {
+      for (long k = 0; k < c->N; k++) t[k] = (c->gmiss[k] * v[k * st]) * v[k * st];
+      s += psum(t, c->N, 1); n += c->gmiss_num;
+    } else if (c->second_order && c->ntrip) {
+      const long nt = c->ntrip;
+      for (long k = 0; k < nt; k++) t[k] = (v[c->ta[k] * st] - 2.0 * v[c->tb[k] * st]) + v[c->tc[k] * st];
+      s += dotp(c, nt, t, 1, t, 1); n += nt;
+    }
+  } else {
+    const long nr = c->nrows, nc = c->ncols; long m;
+    if (slip) {
+      const long pr = nr + 2, pc = nc + 2; double *pd = c->wp;
+      memset(pd, 0, (size_t)(pr * pc) * sizeof(double));
+      for (long r = 0; r < nr; r++) for (long q = 0; q < nc; q++) pd[(r + 1) * pc + q + 1] = v[(r * nc + q) * st];
+      m = 0;
+      for (long r = 0; r < pr; r++) for (long q = 0; q < pc - 1; q++) { const double d = pd[r * pc + q + 1] - pd[r * pc + q]; t[m++] = d * d; }
+      s += psum(t, m, 1); n += m;
+      m = 0;
+      for (long r = 0; r < pr - 1; r++) for (long q = 0; q < pc; q++) { const double d = pd[(r + 1) * pc + q] - pd[r * pc + q]; t[m++] = d * d; }
+      s += psum(t, m, 1); n += m;
+    } else {
+#define V(r, q) v[((r) * nc + (q)) * st]
+      if (nc > 1) { m = 0;
+        for (long r = 0; r < nr; r++) for (long q = 0; q < nc - 1; q++) { const double d = V(r, q + 1) - V(r, q); t[m++] = d * d; }
+        s += psum(t, m, 1); n += m; }
+      if (nr > 1) { m = 0;
+        for (long r = 0; r < nr - 1; r++) for (long q = 0; q < nc; q++) { const double d = V(r + 1, q) - V(r, q); t[m++] = d * d; }
+        s += psum(t, m, 1); n += m; }
+      if (c->second_order) {
+        if (nc > 2) { m = 0;
+          for (long r = 0; r < nr; r++) for (long q = 0; q < nc - 2; q++) { const double d = (V(r, q) - 2.0 * V(r, q + 1)) + V(r, q + 2); t[m++] = d * d; }
+          s += psum(t, m, 1); n += m; }
+        if (nr > 2) { m = 0;
+          for (long r = 0; r < nr - 2; r++) for (long q = 0; q < nc; q++) { const double d = (V(r, q) - 2.0 * V(r + 1, q)) + V(r + 2, q); t[m++] = d * d; }
+          s += psum(t, m, 1); n += m; }
+      }
+#undef V
+    }
+  }
+  *sum_sq = s; *num = n;
+}
+
+/* compute_regularization_terms of the state with subfault sf set to slip p0 and rupture velocity p4 */
+static void regterms(ctx_t *c, long sf, double p0, double p4, double *out) {
+  const long N = c->N; double *xs = c->wx, *ru = c->wr;
+  memcpy(xs, c->x, (size_t)(4 * N) * sizeof(double)); xs[4 * sf] = p0;       /* slips = xs[0:4N:4] */
+  memcpy(ru, c->x + 4 * N, (size_t)N * sizeof(double)); ru[sf] = p4;
+  double slip_term, rup_term;
+  if (c->normalize) {
+    double ss, rs; long sn, rn;
+    smooth(c, xs, 4, 1, &ss, &sn); smooth(c, ru, 1, 0, &rs, &rn);
+    const double slip_mean = (sn > 0) ? ss / (double)(sn > 1 ? sn : 1) : 0.0;
+    const double rup_mean = (rn > 0) ? rs / (double)(rn > 1 ? rn : 1) : 0.0;
+    slip_term = slip_mean / c->slip_ref; rup_term = rup_mean / c->rup_ref;
+  } else {
+    double *t = c->wt;
+    for (long k = 0; k < N; k++) t[k] = xs[4 * k] * xs[4 * k];
+    slip_term = psum(t, N, 1);
+    for (long k = 0; k < N; k++) t[k] = ru[k] * ru[k];
+    rup_term = psum(t, N, 1);
+  }
+  const double slip_pen = c->lam_slip * slip_term, rup_pen = c->lam_rup * rup_term;
+  double moment_pen = 0.0;
+  if (c->use_moment) {
+    double M0;
+    if (c->moment_mode == 1) {
+      if (c->mom_copy) { double *t = c->wt; for (long k = 0; k < N; k++) t[k] = xs[4 * k]; M0 = dotp(c, N, c->mu_area, 1, t, 1); }
+      else M0 = dotp(c, N, c->mu_area, 1, xs, 4);
+    } else M0 = c->rig_area * psum(xs, N, 4);
+    const double rel = (M0 - c->moment_target) / c->moment_target;
+    moment_pen = c->lam_moment * (rel * rel);
+  }
+  out[0] = slip_pen; out[1] = rup_pen; out[2] = moment_pen; out[3] = slip_pen + rup_pen + moment_pen;
+}
+
+/* static GNSS misfit and regularisation terms of the kb proposals */
+long fn_terms(ctx_t *c, long kb) {
+  const long N = c->N, no = c->nobs; const double *x = c->x;
+  for (long j = 0; j < kb; j++) {
+    const long sf = c->c_sf[j]; const double *p = c->c_par + 5 * j;
+    if (c->have_gnss && c->c_which[j] <= 1) {
+      const double r_old = x[4 * sf + 1] * (M_PI / 180.0), r_new = p[1] * (M_PI / 180.0);
+      const double d_ss = p[0] * cos(r_new) - x[4 * sf] * cos(r_old);
+      const double d_ds = p[0] * sin(r_new) - x[4 * sf] * sin(r_old);
+      double *dp = c->dstat_c + j * no, *t = c->wt;
+      for (long i = 0; i < no; i++) dp[i] = c->dstat[i] + (d_ss * c->Gss[i * N + sf] + d_ds * c->Gds[i * N + sf]);
+      for (long i = 0; i < no; i++) { const double r = c->dobs[i] - dp[i]; t[i] = (c->w[i] * r) * r; }
+      const double vr = 1.0 - psum(t, no, 1) / c->gnorm;
+      c->c_fstat[j] = c->gweight * (1.0 - vr); c->c_gn[j] = 1;
+    } else { c->c_fstat[j] = c->f_static; c->c_gn[j] = 0; }
+    if (c->regularize) regterms(c, sf, p[0], p[4], c->c_reg + 4 * j);
+  }
+  return kb;
+}
+
+/* heat-bath decisions in order; returns -(j+1) when proposal j was accepted (and applied), else kb */
+long fn_decide(ctx_t *c, long kb) {
+  const long N = c->N;
+  for (long j = 0; j < kb; j++) {
+    const double f_prop = c->regularize ? (c->vals[j] + c->c_fstat[j]) + c->c_reg[4 * j + 3] : c->vals[j] + c->c_fstat[j];
+    const double dE = f_prop - c->f_curr;
+    const double z = dE / pymax(c->T, 1e-300);
+    double p;
+    if (!isfinite(z)) p = (z > 0) ? 0.0 : 1.0;
+    else if (z >= 0.0) { const double ez = exp(-z); p = ez / (1.0 + ez); }
+    else p = 1.0 / (1.0 + exp(z));
+    const int accept = c->c_u[j] < p;
+    if (dE > 0) c->up_prop++; else c->down_prop++;
+    if (accept) {
+      const long sf = c->c_sf[j]; const double *q = c->c_par + 5 * j;
+      c->x[4 * sf] = q[0]; c->x[4 * sf + 1] = q[1]; c->x[4 * sf + 2] = q[2]; c->x[4 * sf + 3] = q[3]; c->x[4 * N + sf] = q[4];
+      if (c->c_gn[j]) memcpy(c->dstat, c->dstat_c + j * c->nobs, (size_t)c->nobs * sizeof(double));
+      c->f_static = c->c_fstat[j];
+      if (c->regularize) { c->reg_slip = c->c_reg[4 * j]; c->reg_rup = c->c_reg[4 * j + 1]; c->reg_moment = c->c_reg[4 * j + 2];
+                           c->reg_total = c->c_reg[4 * j + 3]; }
+      c->f_curr = f_prop;
+      if (c->f_curr < c->f_best) { c->f_best = c->f_curr; memcpy(c->xbest, c->x, (size_t)(5 * N) * sizeof(double)); c->best_changed = 1; }
+      c->accepted++;
+      if (dE > 0) c->up_acc++; else c->down_acc++;
+      if (j + 1 < kb) { c->s_hi = c->c_rng[4 * j]; c->s_lo = c->c_rng[4 * j + 1]; c->has32 = (long)c->c_rng[4 * j + 2]; c->u32 = c->c_rng[4 * j + 3]; }
+      return -(j + 1);
+    }
+  }
+  return kb;
+}
+"""
+
+    @classmethod
+    def _build(cls):
+        """Compile the C source into the run directory (once per source) and load it."""
+        import ctypes, hashlib, subprocess
+        cdecl = {'long': 'long', 'double': 'double', 'double*': 'double *', 'long*': 'long *', 'void*': 'void *',
+                 'uint64_t': 'uint64_t', 'uint64_t*': 'uint64_t *'}
+        src = cls._CSRC.replace('@FIELDS@', '\n'.join(f'  {cdecl[t]} {n};' for t, n in cls._FIELDS))
+        cc = os.environ.get('CC') or 'gcc'
+        flags = ['-O2', '-shared', '-fPIC', '-ffp-contract=off', '-fno-builtin', '-fno-fast-math']
+        tag = hashlib.sha1((src + cc + ' '.join(flags)).encode()).hexdigest()[:12]
+        so = os.path.abspath(f'fast_native_{tag}.so')
+        if not os.path.exists(so):
+            csrc = os.path.abspath(f'fast_native_{tag}_{os.getpid()}.c'); tmp = so + f'.{os.getpid()}.tmp'
+            with open(csrc, 'w') as fh:
+                fh.write(src)
+            try:
+                subprocess.run([cc, *flags, '-o', tmp, csrc, '-lm'], check=True, capture_output=True, text=True)
+                os.replace(tmp, so)
+            finally:
+                for f in (csrc, tmp):
+                    if os.path.exists(f):
+                        os.remove(f)
+        lib = ctypes.CDLL(so)
+        for nm in ('fn_gen', 'fn_terms', 'fn_decide'):
+            f = getattr(lib, nm); f.argtypes = (ctypes.c_void_p, ctypes.c_long); f.restype = ctypes.c_long
+        cmap = {'long': ctypes.c_long, 'double': ctypes.c_double, 'uint64_t': ctypes.c_uint64}
+        Ctx = type('_FastNativeCtx', (ctypes.Structure,), {'_fields_': [(n, cmap.get(t, ctypes.c_void_p)) for t, n in cls._FIELDS]})
+        return lib, Ctx, os.path.basename(so)
+
+    @staticmethod
+    def _find_ddot():
+        """The dot-product routines of the BLAS libraries loaded in this process (numpy's own among them)."""
+        import ctypes
+        libs = []
+        try:
+            with open('/proc/self/maps') as fh:
+                for ln in fh:
+                    f = ln.split(None, 5)
+                    if len(f) == 6:
+                        pth = f[5].strip(); b = os.path.basename(pth).lower()
+                        if pth.startswith('/') and '.so' in b and pth not in libs and any(
+                                t in b for t in ('blas', 'mkl', 'flexi', 'atlas', 'armpl', 'nvpl', 'blis')):
+                            libs.append(pth)
+        except OSError:
+            pass
+        libs.sort(key=lambda q: 0 if 'numpy' in q.lower() else 1)      # numpy's own library first
+        out = []
+        for pth in libs:
+            try:
+                lib = ctypes.CDLL(pth)
+            except OSError:
+                continue
+            for sym, mode in (('scipy_cblas_ddot64_', 1), ('cblas_ddot64_', 1), ('scipy_cblas_ddot', 2), ('cblas_ddot', 2)):
+                try:
+                    f = getattr(lib, sym)
+                except AttributeError:
+                    continue
+                out.append((ctypes.cast(f, ctypes.c_void_p).value, mode, f'{sym} of {os.path.basename(pth)}', lib))
+        return out
+
+    @classmethod
+    def create(cls, batch, x, rng, slip_b, rake_b, subfault_distances, static_gnss):
+        """The native object, or None (with the reason printed) when the engine has to keep the Python path."""
+        try:
+            if MOVE_STEP_MODE != 'asa':
+                raise RuntimeError("needs MOVE_STEP_MODE = 'asa'")
+            if ACCEPTANCE_MODE == 'metropolis':
+                raise RuntimeError('needs the heat-bath acceptance')
+            if rng.bit_generator.state.get('bit_generator') != 'PCG64':
+                raise RuntimeError('needs the PCG64 generator')
+            self = cls(batch, x, slip_b, rake_b, subfault_distances, static_gnss)
+            self._selftest(x, static_gnss)
+            print(f"[CPU] FAST_CPU_NATIVE: proposals, GNSS and regularisation terms and decisions in compiled code "
+                  f"({self.so}; dot products: {self.ddot_name}); self-test against the Python functions passed "
+                  f"({self.ntest} proposals, bit for bit)")
+            return self
+        except Exception as e:
+            msg = getattr(e, 'stderr', None) or str(e)
+            print(f"[CPU] FAST_CPU_NATIVE not used, the Python path stays: {type(e).__name__}: {str(msg).strip()[:300]}")
+            return None
+
+    def __init__(self, batch, x, slip_b, rake_b, subfault_distances, static_gnss):
+        import ctypes
+        N = int(N_SUBFAULTS); K = int(batch.K); self.batch = batch; self.K = K
+        lib, Ctx, self.so = self._build()
+        self.lib = lib; self.c = c = Ctx(); self._p = ctypes.addressof(c); self._keep = {}
+        f64 = lambda a: np.ascontiguousarray(a, dtype=np.float64)
+        i64 = lambda a: np.ascontiguousarray(a, dtype=np.int64)
+        def arr(name, a):
+            self._keep[name] = a; setattr(c, name, a.ctypes.data); return a
+        c.N, c.K, c.NP = N, K, int(batch.NP)
+        if batch.host.dtype != np.float64 or not batch.host.flags.c_contiguous or batch.host.shape != (K, batch.NP):
+            raise RuntimeError('unexpected kernel-row buffer')
+        arr('host', batch.host)
+        self.vals = arr('vals', np.zeros(K)); self.xbest = arr('xbest', np.zeros(5 * N))
+        self._xptr = None; self._setx(x)
+        self._allowed = [int(v) for v in globals().get('_ALLOWED_WHICH', [0, 1, 2, 3, 4])]
+        self._rise = globals().get('_rise_pair') or (lambda slip, t1, t2: (t1, t2))
+        c.move_all = int(bool(MOVE_ALL_PARAMS)); c.nallowed = len(self._allowed); arr('allowed', i64(self._allowed))
+        self._slip_b = [tuple(float(v) for v in slip_b(k)) for k in range(N)]
+        self._rake_b = [tuple(float(v) for v in rake_b(k)) for k in range(N)]
+        arr('slip_lo', f64([b[0] for b in self._slip_b])); arr('slip_hi', f64([b[1] for b in self._slip_b]))
+        arr('rake_lo', f64([b[0] for b in self._rake_b])); arr('rake_hi', f64([b[1] for b in self._rake_b]))
+        c.t1lo, c.t1hi = (float(v) for v in T1_BOUNDS); c.t2lo, c.t2hi = (float(v) for v in T2_BOUNDS)
+        c.vlo, c.vhi = V_RUP_MIN * 1000.0, V_RUP_MAX * 1000.0
+        self._dist = arr('dist', f64(np.asarray(subfault_distances).reshape(-1)))
+        if self._dist.size != N:
+            raise RuntimeError('unexpected distance array')
+        c.rise_scaled = int(globals().get('RISE_TIME_MODE') == 'slip_scaled' and '_rise_pair' in globals())
+        if c.rise_scaled:
+            c.rise_scale, c.rise_min, c.rise_max = float(RISE_SCALE_S), float(RISE_MIN_S), float(RISE_MAX_S)
+        c.DT = float(DT); c.psm = float(batch._psm)
+        # static GNSS
+        sg = static_gnss; self.have_gnss = sg is not None; c.have_gnss = int(self.have_gnss); no = 0
+        if sg is not None:
+            for a in (sg.G_ss, sg.G_ds, sg.d_obs, sg.w):
+                if a.dtype != np.float64:
+                    raise RuntimeError('static GNSS arrays are not float64')
+            no = int(sg.d_obs.size)
+            if sg.G_ss.shape != (no, N) or sg.G_ds.shape != (no, N):
+                raise RuntimeError('unexpected static GNSS kernel shape')
+            arr('Gss', f64(sg.G_ss)); arr('Gds', f64(sg.G_ds)); arr('dobs', f64(sg.d_obs)); arr('w', f64(sg.w))
+            c.gnorm = float(sg.norm); c.gweight = float(STATIC_GNSS_WEIGHT)
+        c.nobs = no
+        self.dstat = arr('dstat', np.zeros(max(no, 1))); self.dstat_c = arr('dstat_c', np.zeros((K, max(no, 1))))
+        # regularisation
+        c.regularize = int(bool(REGULARIZE)); c.normalize = int(bool(NORMALIZE_PENALTIES)); nt = N
+        c.second_order = int(bool(globals().get('SECOND_ORDER_RUPTURE_SMOOTHING', False)))
+        g = globals().get('_GRAPH'); c.reg_mode = 0; npad = 1
+        if REGULARIZE and NORMALIZE_PENALTIES:
+            if g is not None:
+                c.reg_mode = 1
+                gi, gj = arr('gi', i64(g['i'])), arr('gj', i64(g['j']))
+                gm = arr('gmiss', f64(g['missing'])); c.npair = int(gi.size); c.gmiss_num = int(g['missing'].sum())
+                ta, tb, tc = arr('ta', i64(g['ta'])), arr('tb', i64(g['tb'])), arr('tc', i64(g['tc']))
+                c.ntrip = int(ta.size)
+                if gm.size != N or gj.size != gi.size or tb.size != ta.size or tc.size != ta.size:
+                    raise RuntimeError('unexpected neighbour graph')
+                for a in (gi, gj, ta, tb, tc):
+                    if a.size and (a.min() < 0 or a.max() >= N):
+                        raise RuntimeError('neighbour index out of range')
+                nt = max(nt, int(gi.size), int(ta.size))
+            elif _reg_grid_shape is not None and int(_reg_grid_shape[0]) * int(_reg_grid_shape[1]) == N \
+                    and _reg_grid_shape[0] > 0 and _reg_grid_shape[1] > 0:
+                c.reg_mode = 2; c.nrows, c.ncols = int(_reg_grid_shape[0]), int(_reg_grid_shape[1])
+                npad = (c.nrows + 2) * (c.ncols + 2); nt = max(nt, npad)
+            else:
+                raise RuntimeError('smoothing on a 1-D chain is not covered')
+            c.slip_ref = float(max(SMOOTH_BASELINE_EPS, _slip_smooth0 if _slip_smooth0 is not None else 1.0))
+            c.rup_ref = float(max(SMOOTH_BASELINE_EPS, _rup_smooth0 if _rup_smooth0 is not None else 1.0))
+        c.lam_slip, c.lam_rup = float(LAMBDA_SLIP), float(LAMBDA_RUP)
+        c.use_moment = 0
+        if (REGULARIZE and USE_MOMENT_CONSTRAINT and MOMENT_TARGET is not None and MOMENT_TARGET not in (0, 0.0)
+                and SUBFAULT_LENGTH_KM is not None and SUBFAULT_WIDTH_KM is not None):
+            c.use_moment = 1; mu = globals().get('_MU_AREA')
+            c.moment_target, c.lam_moment = float(MOMENT_TARGET), float(LAMBDA_MOMENT)
+            if mu is not None:
+                c.moment_mode = 1; arr('mu_area', f64(mu))
+                if self._keep['mu_area'].size != N:
+                    raise RuntimeError('unexpected mu*area array')
+            else:
+                c.moment_mode = 2
+                c.rig_area = float(RIGIDITY_PA) * (float(SUBFAULT_LENGTH_KM) * 1e3 * float(SUBFAULT_WIDTH_KM) * 1e3)
+        # proposals of a batch and scratch
+        self.c_sf = arr('c_sf', np.zeros(K, np.int64)); arr('c_which', np.zeros(K, np.int64))
+        self.c_par = arr('c_par', np.zeros((K, 5))); self.c_u = arr('c_u', np.zeros(K)); arr('c_rng', np.zeros((K, 4), np.uint64))
+        self.c_fstat = arr('c_fstat', np.zeros(K)); arr('c_gn', np.zeros(K, np.int64)); self.c_reg = arr('c_reg', np.zeros((K, 4)))
+        arr('wx', np.zeros(4 * N)); arr('wr', np.zeros(N)); arr('wt', np.zeros(max(nt, no, 8) + 8)); arr('wp', np.zeros(npad))
+        self._ddots = self._find_ddot() + [(None, 0, 'plain loop', None)]
+        self.ddot_name = 'none needed'; self.ntest = 0
+        p = self._p
+        self.gen = lambda kb, f=lib.fn_gen: f(p, kb)
+        self.terms = lambda kb, f=lib.fn_terms: f(p, kb)
+        self.decide = lambda kb, f=lib.fn_decide: f(p, kb)
+
+    def _setx(self, x):
+        if x.dtype != np.float64 or not x.flags.c_contiguous or x.size != 5 * N_SUBFAULTS or not x.flags.writeable:
+            raise RuntimeError('unexpected model vector')
+        self._keep['x'] = x; self.c.x = x.ctypes.data; self._xptr = x.ctypes.data
+
+    def _set_rng(self, st):
+        c = self.c; s = st['state']; m = (1 << 64) - 1
+        c.s_hi, c.s_lo = s['state'] >> 64, s['state'] & m; c.i_hi, c.i_lo = s['inc'] >> 64, s['inc'] & m
+        c.has32, c.u32 = int(st['has_uint32']), int(st['uinteger'])
+        self._st = {'bit_generator': st['bit_generator'], 'state': dict(s), 'has_uint32': st['has_uint32'], 'uinteger': st['uinteger']}
+
+    def _get_rng(self):
+        c = self.c; st = self._st
+        st['state']['state'] = (int(c.s_hi) << 64) | int(c.s_lo); st['has_uint32'] = int(c.has32); st['uinteger'] = int(c.u32)
+        return st
+
+    def begin(self, x, d_static, f_static, reg, f_curr, f_best, T, tau, rng):
+        """Take over the chain's state at the start of a temperature step."""
+        c = self.c
+        if x.ctypes.data != self._xptr:
+            self._setx(x)
+        self._set_rng(rng.bit_generator.state)
+        if self.have_gnss:
+            self.dstat[:] = d_static
+        self._dpy = d_static
+        c.f_static = f_static
+        if reg is not None:
+            c.reg_slip, c.reg_rup, c.reg_moment, c.reg_total = reg['slip'], reg['rup'], reg['moment'], reg['total']
+        c.f_curr, c.f_best, c.T, c.tau = f_curr, f_best, T, tau
+        c.accepted = c.up_prop = c.up_acc = c.down_prop = c.down_acc = c.best_changed = 0
+
+    def end(self, rng):
+        """Hand the chain's state back: (d_static, f_static, reg, f_curr, f_best, new best model or None, accepted,
+        uphill proposed, uphill accepted, downhill proposed, downhill accepted)."""
+        c = self.c
+        rng.bit_generator.state = self._get_rng()
+        return (self.dstat.copy() if self.have_gnss else self._dpy, float(c.f_static),
+                {'slip': float(c.reg_slip), 'rup': float(c.reg_rup), 'moment': float(c.reg_moment), 'total': float(c.reg_total)},
+                float(c.f_curr), float(c.f_best), self.xbest.copy() if c.best_changed else None,
+                int(c.accepted), int(c.up_prop), int(c.up_acc), int(c.down_prop), int(c.down_acc))
+
+    # ---- self-test: the engine's own Python lines as the reference ----
+    def _ref_gen(self, rng, x, kb):
+        N = N_SUBFAULTS; out = []
+        for _j in range(kb):
+            sf = rng.integers(0, N)
+            whichs = list(self._allowed) if MOVE_ALL_PARAMS else [self._allowed[rng.integers(0, len(self._allowed))]]
+            base = 4 * sf
+            pk = [x[base + 0], x[base + 1], x[base + 2], x[base + 3], x[4 * N + sf]]
+            for which in whichs:
+                if which == 0:
+                    pk[0] = propose_param(rng, pk[0], self._slip_b[sf], 0.0)
+                elif which == 1:
+                    pk[1] = propose_param(rng, pk[1], self._rake_b[sf], 0.0)
+                elif which == 2:
+                    pk[2] = propose_param(rng, pk[2], T1_BOUNDS, 0.0)
+                elif which == 3:
+                    pk[3] = propose_param(rng, pk[3], T2_BOUNDS, 0.0)
+                elif which == 4:
+                    v_curr = max(float(pk[4]), 1e-6)
+                    pk[4] = propose_param(rng, v_curr, (V_RUP_MIN * 1000.0, V_RUP_MAX * 1000.0), 0.0)
+            which = min(whichs)
+            t_eval = float(self._dist[sf]) / max(pk[4], 1e-6)
+            pe = (pk[0], pk[1], *self._rise(pk[0], pk[2], pk[3]), t_eval, pk[4])
+            u = rng.random()
+            out.append((sf, base, pe, pk, which, u, rng.bit_generator.state))
+        return out
+
+    def _ref_terms(self, x, cd, d_static, f_static, sg):
+        sf, base, pe, pk, which, u, rst = cd
+        if sg is not None and which <= 1:
+            dsp = d_static + static_gnss_delta(sf, x[base + 0], x[base + 1], pk[0], pk[1], sg)
+            fs = compute_static_gnss_misfit(dsp, sg)
+        else:
+            dsp = d_static; fs = f_static
+        rp = None
+        if REGULARIZE:
+            xp = x.copy()
+            xp[base + 0] = pk[0]; xp[base + 1] = pk[1]; xp[base + 2] = pk[2]; xp[base + 3] = pk[3]; xp[4 * N_SUBFAULTS + sf] = pk[4]
+            rp = compute_regularization_terms(xp)
+        return dsp, fs, rp
+
+    def _selftest(self, x0, sg):
+        """Proposals, kernel rows, GNSS and regularisation terms and decisions of the compiled code against the
+        engine's Python functions on test states, bit for bit; chooses the dot-product routine that reproduces
+        np.dot. Raises when anything differs. Leaves the model, the generator and the step scale as they were."""
+        c = self.c; N = N_SUBFAULTS; K = self.K; batch = self.batch
+        bits = lambda a: np.asarray(a, dtype=np.float64).tobytes()
+        tr = np.random.Generator(np.random.PCG64(20240403))            # test states (not the chain's generator)
+        rng = np.random.Generator(np.random.PCG64(7))                  # reference generator for the proposals
+        lo = np.array([b[0] for b in self._slip_b]); hi = np.array([b[1] for b in self._slip_b])
+        rlo = np.array([b[0] for b in self._rake_b]); rhi = np.array([b[1] for b in self._rake_b])
+        tau_keep = globals().get('_ASA_TAU'); host_keep = batch.host.copy(); xkeep = self._keep['x']
+        ntrial = max(12, -(-192 // K)); cases = []
+        try:
+            for it in range(ntrial):
+                xt = np.array(x0, dtype=np.float64, copy=True)
+                if it % 4:                                              # every 4th state is the start model
+                    f = tr.random(N) * (0.02 if it % 4 == 1 else 1.0)
+                    xt[0:4 * N:4] = lo + f * (hi - lo)
+                    xt[1:4 * N:4] = rlo + tr.random(N) * (rhi - rlo)
+                    xt[2:4 * N:4] = T1_BOUNDS[0] + tr.random(N) * (T1_BOUNDS[1] - T1_BOUNDS[0])
+                    xt[3:4 * N:4] = T2_BOUNDS[0] + tr.random(N) * (T2_BOUNDS[1] - T2_BOUNDS[0])
+                    xt[4 * N:] = 1000.0 * (V_RUP_MIN + tr.random(N) * (V_RUP_MAX - V_RUP_MIN))
+                tau = float(ASA_TAU0 * 10.0 ** (-3.0 * tr.random()))
+                globals()['_ASA_TAU'] = tau
+                kb = K if it % 5 else max(1, K - 1)
+                st0 = rng.bit_generator.state
+                cands = self._ref_gen(rng, xt, kb)
+                batch.fill(cands); rows = batch.host.copy()
+                d_static = static_gnss_forward(xt, sg) if sg is not None else None
+                f_static = compute_static_gnss_misfit(d_static, sg) if sg is not None else 0.0
+                reg = compute_regularization_terms(xt)
+                T = float(10.0 ** (-2.0 - 3.0 * tr.random()))
+                f_curr = 100.0 + f_static + reg['total']
+                terms = [self._ref_terms(xt, cd, d_static, f_static, sg) for cd in cands]
+                vals = np.array([100.0 + T * (4.0 * tr.random() - 2.0) + (f_static - t[1]) + (reg['total'] - (t[2]['total'] if t[2] else 0.0))
+                                 for t in terms] + [0.0] * (K - kb))
+                cases.append((xt, tau, kb, st0, cands, rows, d_static, f_static, reg, T, f_curr, terms, vals))
+        finally:
+            globals()['_ASA_TAU'] = tau_keep; batch.host[:] = host_keep
+
+        def run(ddot, mode, mom_copy):
+            c.ddot = ddot; c.ddot_mode = mode; c.mom_copy = mom_copy
+            for (xt, tau, kb, st0, cands, rows, d_static, f_static, reg, T, f_curr, terms, vals) in cases:
+                xw = xt.copy(); self._setx(xw); self._set_rng(st0)
+                if self.have_gnss:
+                    self.dstat[:] = d_static
+                c.f_static = f_static; c.reg_slip, c.reg_rup, c.reg_moment, c.reg_total = (reg[k] for k in ('slip', 'rup', 'moment', 'total'))
+                c.f_curr = f_curr; c.f_best = f_curr; c.T = T; c.tau = tau
+                c.accepted = c.up_prop = c.up_acc = c.down_prop = c.down_acc = c.best_changed = 0
+                self.gen(kb)
+                if bits(batch.host) != bits(rows):
+                    return 'kernel rows'
+                for j, cd in enumerate(cands):
+                    if int(self.c_sf[j]) != int(cd[0]) or bits(self.c_par[j]) != bits(cd[3]) or bits(self.c_u[j]) != bits(cd[5]):
+                        return 'proposals'
+                if self._get_rng() != cands[-1][6]:
+                    return 'generator state'
+                self.terms(kb)
+                for j, (cd, (dsp, fs, rp)) in enumerate(zip(cands, terms)):
+                    if bits(self.c_fstat[j]) != bits(fs) or (self.have_gnss and cd[4] <= 1 and bits(self.dstat_c[j]) != bits(dsp)):
+                        return 'static GNSS term'
+                    if rp is not None and bits(self.c_reg[j]) != bits([rp['slip'], rp['rup'], rp['moment'], rp['total']]):
+                        return 'regularisation terms'
+                # decisions: the engine's lines
+                self.vals[:] = vals; m = self.decide(kb)
+                xr = xt.copy(); f_c = f_curr; acc = None; up = dn = 0
+                for j, (cd, (dsp, fs, rp)) in enumerate(zip(cands, terms)):
+                    f_prop = float(vals[j]) + fs + rp['total'] if rp is not None else float(vals[j]) + fs
+                    dE = f_prop - f_c; z = dE / max(T, 1e-300)
+                    if not math.isfinite(z):
+                        pr = 0.0 if z > 0 else 1.0
+                    elif z >= 0.0:
+                        ez = math.exp(-z); pr = ez / (1.0 + ez)
+                    else:
+                        pr = 1.0 / (1.0 + math.exp(z))
+                    if dE > 0:
+                        up += 1
+                    else:
+                        dn += 1
+                    if cd[5] < pr:
+                        sf, base, pk = cd[0], cd[1], cd[3]
+                        xr[base + 0] = pk[0]; xr[base + 1] = pk[1]; xr[base + 2] = pk[2]; xr[base + 3] = pk[3]; xr[4 * N + sf] = pk[4]
+                        f_c = f_prop; acc = j
+                        break
+                if m != (kb if acc is None else -(acc + 1)) or bits(xw) != bits(xr) or bits(c.f_curr) != bits(f_c) \
+                        or (int(c.up_prop), int(c.down_prop)) != (up, dn):
+                    return 'decisions'
+                if acc is not None:
+                    dsp, fs, rp = terms[acc]
+                    if bits(c.f_static) != bits(fs) or (self.have_gnss and bits(self.dstat) != bits(dsp)) \
+                            or (rp is not None and bits(c.reg_total) != bits(rp['total'])) \
+                            or self._get_rng() != (cands[acc][6] if acc + 1 < kb else cands[-1][6]):
+                        return 'state after an accepted proposal'
+            return None
+
+        try:
+            why = []
+            for ddot, mode, name, _lib in self._ddots:
+                for mom_copy in (0, 1):
+                    bad = run(ddot, mode, mom_copy)
+                    if bad is None:
+                        self.ddot_name = name; self.ntest = sum(cs[2] for cs in cases)
+                        return
+                    why.append(f'{name}: {bad}')
+                    if bad in ('kernel rows', 'proposals', 'generator state', 'static GNSS term', 'decisions'):
+                        break                                           # does not depend on the dot product
+            raise RuntimeError('self-test differs from the Python functions (' + '; '.join(dict.fromkeys(why)) + ')')
+        finally:
+            self._setx(xkeep); batch.host[:] = host_keep
+
 
 def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip=0.0, static_gnss=None):
     """
@@ -2302,6 +2975,7 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
     _fast = None
     _fastc = None
     _batch = None
+    _native = None
     if gpu_enabled:
         n_tr = N_STATIONS * N_COMPONENTS
         if Gss_f_list_gpu is None:      # lean fast path: it also builds the contributions
@@ -2331,14 +3005,14 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
             contribs_gpu = [cp.ascontiguousarray(c, dtype=_fast.rt).reshape(-1) for c in contribs_gpu]
             d_syn_gpu = cp.array(d_syn_gpu, dtype=_fast.rt, order='C').reshape(-1)
             d_syn_f = d_syn_gpu
-            if int(FAST_GPU_BATCH) > 1:
+            if int(FAST_GPU_BATCH) > 1 or FAST_CPU_NATIVE:
                 if isinstance(_fast, _FastGPUMove2) and ACCEPTANCE_MODE != 'metropolis':
-                    _batch = _FastGPUBatch(_fast, int(FAST_GPU_BATCH), cp)
+                    _batch = _FastGPUBatch(_fast, max(1, int(FAST_GPU_BATCH)), cp)
                     contribs_gpu = _batch.adopt(contribs_gpu)
                     _batch_ncpu = max(0, min(int(FAST_GPU_BATCH_CPU), _batch.K))
                     print(f"[GPU] {_batch.K} proposals per kernel launch (FAST_GPU_BATCH), CPU terms of {_batch_ncpu} ahead of the read")
                 else:
-                    print("[GPU] FAST_GPU_BATCH needs FAST_GPU_LAZY and the heat-bath acceptance; one proposal per launch")
+                    print("[GPU] FAST_GPU_BATCH and FAST_CPU_NATIVE need FAST_GPU_LAZY and the heat-bath acceptance; one proposal per launch")
             print(f"[GPU] fast move enabled ({FAST_GPU_DTYPE}, FFT length {_fast.npad} instead of {N_PAD})")
         elif FAST_GPU_MOVE:
             print("[GPU] FAST_GPU_MOVE requested but the misfit settings are not supported; using the standard path")
@@ -2536,6 +3210,14 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
     print(f"  Rupture velocity proposal: σ_v ≈ {sigma_v_kmps:.3f} km/s ({step_rup_vel:.2f} of span {v_span_kmps:.2f} km/s)")
     print(f"  Approx σ_t at median dist {med_dist_m/1000.0:.1f} km around v≈{v_ref_mps/1000.0:.2f} km/s: σ_t ≈ {sigma_t_s:.3f} s")
 
+    if FAST_CPU_NATIVE:
+        if _batch is not None:
+            x = np.ascontiguousarray(x, dtype=np.float64)
+            _native = _FastNative.create(_batch, x, rng, lambda k: SLIP_BOUNDS, lambda k: RAKE_BOUNDS, subfault_distances, static_gnss)
+            if _native is None and int(FAST_GPU_BATCH) <= 1:
+                _batch = None
+        else:
+            print("[CPU] FAST_CPU_NATIVE needs FAST_GPU_MOVE with FAST_GPU_LAZY and the heat-bath acceptance; not used")
     while T > T_MIN and outer < MAX_OUTER:
         # Diagnostics counters for this temperature
         accepted_this_temp = 0
@@ -2549,6 +3231,28 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                 print(f"  [asa] step scale tau={_ASA_TAU:.3e} at T={T:.3e}")
         # FAST_GPU_BATCH: the next proposals of the chain, made from the current state, in one set of launches
         _bi = 0
+        if _native is not None:
+            # FAST_CPU_NATIVE: the same chain; Python launches the kernels, reads the misfits and commits
+            _native.begin(x, d_static, f_static, reg if REGULARIZE else None, f_curr, f_best, T, _ASA_TAU, rng)
+            while _bi < INNER_PER_TEMP:
+                _kb = min(_batch.K, INNER_PER_TEMP - _bi)
+                _native.gen(_kb)
+                _tot = _batch.launch(d_syn_gpu)
+                _native.terms(_kb)                # GNSS and regularisation terms while the device works
+                _tot.get(out=_native.vals)
+                _m = _native.decide(_kb)
+                if _m < 0:                        # proposal -_m - 1 was accepted
+                    _m = -_m
+                    _batch.commit(_m - 1, contribs_gpu[_native.c_sf[_m - 1]], d_syn_gpu)
+                _bi += _m
+            (d_static, f_static, _nreg, f_curr, f_best, _xb, accepted_this_temp,
+             uphill_prop, uphill_acc, downhill_prop, downhill_acc) = _native.end(rng)
+            if REGULARIZE:
+                reg = _nreg
+            if _xb is not None:
+                x_best = _xb
+            total_moves += INNER_PER_TEMP
+            d_syn_f = d_syn_gpu
         while _batch is not None and _bi < INNER_PER_TEMP:
             _kb = min(_batch.K, INNER_PER_TEMP - _bi)
             _cands = []
