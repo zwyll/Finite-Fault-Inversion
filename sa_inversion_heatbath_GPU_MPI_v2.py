@@ -216,6 +216,8 @@ USE_GPU_FORWARD = True        # Keep G, d_obs, d_syn on GPU and do forward on GP
 FAST_GPU_MOVE = False         # fast GPU proposal evaluation (_FastGPUMove); L1/L2 + correlation (+ amplitude) misfit only
 FAST_GPU_DTYPE = 'float64'    # 'float64' = the engine's arithmetic; 'float32' = single-precision spectra and traces
 FAST_GPU_LAZY = True          # FAST_GPU_MOVE: closed-form source spectrum, stored FFT plans, arrays written only on acceptance
+FAST_GPU_BATCH = 1            # FAST_GPU_LAZY: proposals per kernel launch (1 = one at a time); same chain and results for any value
+FAST_GPU_BATCH_CPU = 1        # FAST_GPU_BATCH: proposals whose GNSS and regularisation terms are computed while the device works
 FAST_CPU_MOVE = False         # fast CPU proposal evaluation (_FastCPUMove), used when the GPU path is off
 FAST_CPU_THREADS = 1          # Python threads over the traces for FAST_CPU_MOVE
 FAST_T0_CALIBRATION = True    # with a fast move path: T0 calibration trial moves go through it (not the CPU forward + filter)
@@ -2004,6 +2006,175 @@ extern "C" __global__ void commit_move(const T* vm, const int ns, const int n, c
         self.move(sf, params, c, z); self.commit(c, z)
         return c
 
+
+class _FastGPUBatch:
+    """FAST_GPU_BATCH: the misfits of K proposals against the same current state in one set of kernel launches and
+    one read (the forward model and misfit of _FastGPUMove2, K times). The engine goes through the K proposals in
+    order and stops at the first accepted one; commit(j, ...) applies proposal j in place, as _FastGPUMove2.commit
+    does for a single proposal. The proposals after an accepted one were computed for a state that no longer
+    exists and are discarded. Each misfit equals the one _FastGPUMove2.move returns for the same proposal, bit for
+    bit: the kernels do the same arithmetic in the same order per trace.
+    The kernels of all subfaults and the contributions of all subfaults are kept as one array each, so that one
+    launch can address the subfault of every proposal."""
+
+    NP = 10                                              # per proposal: n1 n2 ns subfault T1 T2 slip Tsmear cos sin
+    _SRC = r"""
+#include <cupy/complex.cuh>
+typedef REAL real_t;
+extern "C" __global__ void comb_b(const complex<real_t>* gss, const complex<real_t>* gds, const complex<real_t>* cc,
+                                  const double* fp, const int ntr, const int nfp, const long long total,
+                                  complex<real_t>* spec) {
+  const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; if (idx >= total) return;
+  const long long r = idx / nfp; const int f = (int)(idx - r * nfp); const int k = (int)(r / ntr);
+  const int tr = (int)(r - (long long)k * ntr);
+  const double* q = fp + 10 * k; const long long go = ((long long)q[3] * ntr + tr) * nfp + f;
+  spec[idx] = (gss[go] * (real_t)q[8] + gds[go] * (real_t)q[9]) * cc[(long long)k * nfp + f];
+}
+extern "C" __global__ void stats_b(const real_t* x, const real_t* dsyn, const real_t* vm, const double* fp,
+                                   const real_t* call, const real_t* inv_rms, const int n, const int npad, const int ntr,
+                                   real_t* y, double* out) {
+  const int b = blockIdx.x; const int k = b / ntr; const int tr = b - k * ntr; const int ns = (int)fp[10 * k + 2];
+  const size_t off = (size_t)tr * n; const size_t offv = (size_t)b * npad; const size_t offy = (size_t)b * n;
+  const real_t* cold = call + (size_t)fp[10 * k + 3] * ntr * n;          // the contribution of this proposal's subfault
+  const double w = inv_rms[tr]; const real_t fn = (real_t)npad;
+  double a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    const int j = i - (ns > 0 ? ns : 0);
+    const real_t c = (j >= 0) ? vm[offv + j] / fn : (real_t)0;
+    double p = (double)dsyn[off + i] + ((double)c - (double)cold[off + i]);
+    double yy = p * w; y[offy + i] = (real_t)yy; double xx = x[off + i]; double d = xx - yy;
+    a0 += fabs(d); a1 += d * d; a2 += yy; a3 += yy * yy; a4 += xx * yy; }
+  __shared__ double s[5][512];
+  s[0][threadIdx.x] = a0; s[1][threadIdx.x] = a1; s[2][threadIdx.x] = a2; s[3][threadIdx.x] = a3; s[4][threadIdx.x] = a4;
+  __syncthreads();
+  for (int st = blockDim.x / 2; st > 0; st >>= 1) {
+    if (threadIdx.x < st) for (int q = 0; q < 5; q++) s[q][threadIdx.x] += s[q][threadIdx.x + st];
+    __syncthreads(); }
+  if (threadIdx.x == 0) for (int q = 0; q < 5; q++) out[(size_t)b * 5 + q] = s[q][0];
+}
+extern "C" __global__ void fin_b(const double* sm0, const double* mx, const double* sx, const double* sxx,
+                                 const double* bp0, const double* Po, const int ntr, const int ncomp, const int nbands,
+                                 const int n, const double l1w, const double l2w, const double lw, const double hw,
+                                 const double aw, const double minstd, const double clo, const double chi, double* total) {
+  const int kb = blockIdx.x; const double* sm = sm0 + (size_t)kb * ntr * 5; const double* bp = bp0 + (size_t)kb * ntr * nbands;
+  __shared__ double s[256]; double acc = 0;
+  for (int tr = threadIdx.x; tr < ntr; tr += blockDim.x) {
+    const double* q = sm + tr * 5;
+    const double my = q[2] / n; const double vy = q[3] / n - my * my; const double sy = sqrt(vy > 0 ? vy : 0.0);
+    const double cov = q[4] / n - mx[tr] * my;
+    const bool valid = (sx[tr] >= minstd) && (sy >= minstd);
+    acc += lw * (l1w * q[0] + l2w * q[1]) / (double)n + hw * (valid ? 1.0 - cov / (sx[tr] * sy + 1e-300) : 1.0); }
+  if (aw > 0) {
+    const int nsta = ntr / ncomp;
+    if (nbands > 0) {
+      for (int t = threadIdx.x; t < nsta * nbands; t += blockDim.x) {
+        const int st = t / nbands, b = t % nbands; double ps = 0;
+        for (int c = 0; c < ncomp; c++) ps += bp[(st * ncomp + c) * nbands + b];
+        double r = sqrt(ps / fmax(Po[b * nsta + st], 1e-300)); r = fmin(fmax(r, clo), chi);
+        const double lr = log(r); acc += aw * lr * lr; }
+    } else {
+      for (int st = threadIdx.x; st < nsta; st += blockDim.x) {
+        double ps = 0, po = 0;
+        for (int c = 0; c < ncomp; c++) { ps += sm[(st * ncomp + c) * 5 + 3]; po += sxx[st * ncomp + c]; }
+        double r = sqrt(ps / fmax(po, 1e-300)); r = fmin(fmax(r, clo), chi);
+        const double lr = log(r); acc += aw * lr * lr; } } }
+  s[threadIdx.x] = acc; __syncthreads();
+  for (int st = blockDim.x / 2; st > 0; st >>= 1) { if (threadIdx.x < st) s[threadIdx.x] += s[threadIdx.x + st]; __syncthreads(); }
+  if (threadIdx.x == 0) total[kb] = s[0];
+}"""
+
+    def __init__(self, fm, K, cp):
+        from cupy.cuda import cufft
+        self.fm, self.cp, self.K = fm, cp, int(K)
+        K, ntr, npad, N = self.K, fm.ntr, fm.npad, N_POINTS
+        nfp, B, nb = npad // 2 + 1, K * fm.ntr, fm.nbands
+        cs, CX = ('complex64', 'complex<float>') if fm.f32 else ('complex128', 'complex<double>')
+        mod = cp.RawModule(code=self._SRC.replace('REAL', 'float' if fm.f32 else 'double'))
+        self.k_comb, self.k_stats, self.k_fin = (mod.get_function(n) for n in ('comb_b', 'stats_b', 'fin_b'))
+        self.k_cc = cp.ElementwiseKernel(
+            'raw float64 fp, int32 npad, int32 nfp, int32 npts, float64 dt', f'{cs} o',
+            '''const int k = i / nfp; const int ib = i - k * nfp; const int q = 10 * k;
+               const int n1 = (int)fp[q], n2 = (int)fp[q + 1];
+               if (n1 + n2 <= 0 || n1 + n2 > npts) { o = ''' + CX + '''(0); }
+               else {
+                 const double T1 = fp[q + 4], T2 = fp[q + 5], S = fp[q + 6], Tsm = fp[q + 7];
+                 const double th = 2.0 * M_PI * (double)ib / (double)npad; const double tt = T1 + T2;
+                 const double a1 = M_PI * dt / T1, a2 = M_PI * dt / T2, b2 = M_PI * (n1 * dt - T1) / T2;
+                 double sb, cb, sp, cph; sincos(b2, &sb, &cb); sincos(th * n1, &sp, &cph);
+                 complex<double> s1 = dsum(th, n1) - 0.5 * (dsum(th - a1, n1) + dsum(th + a1, n1));
+                 complex<double> s2 = dsum(th, n2) + 0.5 * (complex<double>(cb, sb) * dsum(th - a2, n2)
+                                                           + complex<double>(cb, -sb) * dsum(th + a2, n2));
+                 complex<double> c = (s1 + complex<double>(cph, -sp) * s2) / tt;
+                 const double xx = (double)ib / ((double)npad * dt) * Tsm;
+                 const double sc = (xx == 0.0) ? 1.0 : sin(M_PI * xx) / (M_PI * xx);
+                 c = c * (S * sc);
+                 o = ''' + CX + '''(c); }''',
+            'fast_batch_cc_' + cs,
+            preamble='''
+               __device__ complex<double> dsum(double phi, int n) {
+                 if (n <= 0) return complex<double>(0.0, 0.0);
+                 phi -= 2.0 * M_PI * rint(phi / (2.0 * M_PI));
+                 const double h = 0.5 * phi; double sh, ch, sa, ca;
+                 sincos(h, &sh, &ch); sincos(h * (n - 1), &sa, &ca);
+                 const double r = (fabs(sh) < 1e-12) ? (double)n : (sa * ch + ca * sh) / sh;
+                 return complex<double>(r * ca, -r * sa); }''')
+        # the kernels of all subfaults as one array; the single-move path keeps working on views of it
+        self.Gss3 = cp.stack(fm.Gss); fm.Gss = [self.Gss3[k] for k in range(len(fm.Gss))]
+        self.Gds3 = cp.stack(fm.Gds); fm.Gds = [self.Gds3[k] for k in range(len(fm.Gds))]
+        self.C = None                                    # contributions of all subfaults, set by adopt()
+        self.host = np.zeros((K, self.NP)); self.fp = cp.zeros((K, self.NP))
+        self.ccb = cp.empty((K, nfp), fm.ct); self.spec = cp.empty((B, nfp), fm.ct)
+        self.vm = cp.empty((B, npad), fm.rt); self.y = cp.empty((B, N), fm.rt); self.Y = cp.empty((B, fm.nf), fm.ct)
+        self.sums = cp.empty((B, 5)); self.bp = cp.empty((B, max(nb, 1))); self.total = cp.empty(K)
+        self.vmv = [self.vm[j * ntr:(j + 1) * ntr] for j in range(K)]
+        self.plan_inv = cufft.Plan1d(npad, cufft.CUFFT_C2R if fm.f32 else cufft.CUFFT_Z2D, B)
+        self.plan_fwd = cufft.Plan1d(N, cufft.CUFFT_R2C if fm.f32 else cufft.CUFFT_D2Z, B)
+        self._inv_dir, self._fwd_dir = cufft.CUFFT_INVERSE, cufft.CUFFT_FORWARD
+        self._i_ntr, self._i_n, self._i_npad, self._i_nfp = np.int32(ntr), np.int32(N), np.int32(npad), np.int32(nfp)
+        self._i_nf, self._i_nb = np.int32(fm.nf), np.int32(nb)
+        self._tot = np.int64(B * nfp); self._grid = (int((B * nfp + 255) // 256),)
+        self._fin = (np.int32(ntr), np.int32(N_COMPONENTS), np.int32(nb), np.int32(N), float(WAVELET_L1_WEIGHT),
+                     float(WAVELET_L2_WEIGHT), float(WAVELET_LOW_GROUP_WEIGHT), float(WAVELET_HIGH_GROUP_WEIGHT),
+                     float(AMP_MISFIT_WEIGHT), float(FREQ_GROUP_MIN_STD), fm.clip[0], fm.clip[1])
+        self._psm = float(PATCH_SMEAR_KM) * 1000.0
+
+    def adopt(self, contribs):
+        """Keep the contributions of all subfaults as one array; returns the list of its rows (views), which the
+        engine uses as before (commit writes into them in place)."""
+        self.C = self.cp.ascontiguousarray(self.cp.stack(contribs))
+        return [self.C[k] for k in range(self.C.shape[0])]
+
+    def run(self, cands, d_syn):
+        """Launch the misfits of the proposals cands[j] = (subfault, ..., params at index 2) against the current
+        state; returns the device array of K misfits (read it once with .get()). Fewer than K proposals: the last
+        one fills the batch."""
+        a = self.host; k = -1
+        for k, cd in enumerate(cands):
+            p = cd[2]
+            T1 = max(float(p[2]), DT); T2 = max(float(p[3]), DT); v = p[5] if len(p) > 5 else None
+            r = math.radians(float(p[1]))
+            a[k] = (int(round(T1 / DT)), int(round(T2 / DT)), int(round(float(p[4]) / DT)), cd[0], T1, T2, float(p[0]),
+                    self._psm / max(float(v), 1e-6) if (self._psm > 0.0 and v is not None) else 0.0, math.cos(r), math.sin(r))
+        if k + 1 < self.K:
+            a[k + 1:] = a[k]
+        fm = self.fm
+        self.fp.set(a)
+        self.k_cc(self.fp, self._i_npad, self._i_nfp, self._i_n, DT, self.ccb)
+        self.k_comb(self._grid, (256,), (self.Gss3, self.Gds3, self.ccb, self.fp, self._i_ntr, self._i_nfp, self._tot, self.spec))
+        self.plan_inv.fft(self.spec, self.vm, self._inv_dir)
+        self.k_stats((self.K * fm.ntr,), (512,), (fm.x, d_syn, self.vm, self.fp, self.C, fm.inv, self._i_n, self._i_npad,
+                                                   self._i_ntr, self.y, self.sums))
+        if fm.nbands:
+            self.plan_fwd.fft(self.y, self.Y, self._fwd_dir)
+            fm.k_bp((self.K * fm.ntr,), (128,), (self.Y, self._i_nf, fm.lo, fm.hi, self._i_nb, self.bp))
+        self.k_fin((self.K,), (256,), (self.sums, fm.mx, fm.sx, fm.sxx, self.bp, fm.Po, *self._fin, self.total))
+        return self.total
+
+    def commit(self, j, old, d_syn):
+        """Apply proposal j of the last batch: old <- its contribution, d_syn <- d_syn + new - old (in place)."""
+        fm = self.fm
+        fm.k_commit((fm.ntr,), (512,), (self.vmv[j], np.int32(int(self.host[j, 2])), self._i_n, self._i_npad, old, d_syn))
+
 def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip=0.0, static_gnss=None):
     """
     Run Simulated Annealing with optional Replica Exchange Parallel Tempering.
@@ -2130,6 +2301,7 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
 
     _fast = None
     _fastc = None
+    _batch = None
     if gpu_enabled:
         n_tr = N_STATIONS * N_COMPONENTS
         if Gss_f_list_gpu is None:      # lean fast path: it also builds the contributions
@@ -2159,6 +2331,14 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
             contribs_gpu = [cp.ascontiguousarray(c, dtype=_fast.rt).reshape(-1) for c in contribs_gpu]
             d_syn_gpu = cp.array(d_syn_gpu, dtype=_fast.rt, order='C').reshape(-1)
             d_syn_f = d_syn_gpu
+            if int(FAST_GPU_BATCH) > 1:
+                if isinstance(_fast, _FastGPUMove2) and ACCEPTANCE_MODE != 'metropolis':
+                    _batch = _FastGPUBatch(_fast, int(FAST_GPU_BATCH), cp)
+                    contribs_gpu = _batch.adopt(contribs_gpu)
+                    _batch_ncpu = max(0, min(int(FAST_GPU_BATCH_CPU), _batch.K))
+                    print(f"[GPU] {_batch.K} proposals per kernel launch (FAST_GPU_BATCH), CPU terms of {_batch_ncpu} ahead of the read")
+                else:
+                    print("[GPU] FAST_GPU_BATCH needs FAST_GPU_LAZY and the heat-bath acceptance; one proposal per launch")
             print(f"[GPU] fast move enabled ({FAST_GPU_DTYPE}, FFT length {_fast.npad} instead of {N_PAD})")
         elif FAST_GPU_MOVE:
             print("[GPU] FAST_GPU_MOVE requested but the misfit settings are not supported; using the standard path")
@@ -2367,7 +2547,159 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
             globals()['_ASA_TAU'] = ASA_TAU0 * (T / T0_global) ** ASA_TAU_POWER
             if outer % 50 == 0:
                 print(f"  [asa] step scale tau={_ASA_TAU:.3e} at T={T:.3e}")
-        for inner in range(INNER_PER_TEMP):
+        # FAST_GPU_BATCH: the next proposals of the chain, made from the current state, in one set of launches
+        _bi = 0
+        while _batch is not None and _bi < INNER_PER_TEMP:
+            _kb = min(_batch.K, INNER_PER_TEMP - _bi)
+            _cands = []
+            for _j in range(_kb):
+                # Pick random subfault and parameter index (0..4)
+                sf = rng.integers(0, N_SUBFAULTS)
+                _whichs = [0, 1, 2, 3, 4] if MOVE_ALL_PARAMS else [rng.integers(0, 5)]
+                base = 4 * sf
+                # Current params for this subfault (rupture velocity stored)
+                params_k = [x[base+0], x[base+1], x[base+2], x[base+3], x[4*N_SUBFAULTS + sf]]
+                # Propose
+                for which in _whichs:
+                    if which == 0:
+                        params_k[0] = propose_param(rng, params_k[0], SLIP_BOUNDS, step_slip)
+                    elif which == 1:
+                        params_k[1] = propose_param(rng, params_k[1], RAKE_BOUNDS, step_rake, wrap=True)
+                    elif which == 2:
+                        params_k[2] = propose_param(rng, params_k[2], T1_BOUNDS, step_t1)
+                    elif which == 3:
+                        params_k[3] = propose_param(rng, params_k[3], T2_BOUNDS, step_t2)
+                    elif which == 4:
+                        # Propose directly in rupture velocity space (m/s)
+                        vmin = V_RUP_MIN * 1000.0
+                        vmax = V_RUP_MAX * 1000.0
+                        v_curr = max(float(params_k[4]), 1e-6)
+                        v_prop = propose_param(rng, v_curr, (vmin, vmax), step_rup_vel)
+                        params_k[4] = v_prop  # store velocity
+                which = min(_whichs)  # 0 when slip changed (static GNSS update)
+
+                # Convert stored velocity to rupture time for forward model
+                dist = float(subfault_distances[sf])
+                t_eval = dist / max(params_k[4], 1e-6)
+                params_eval = (
+                    params_k[0], params_k[1], params_k[2], params_k[3], t_eval, params_k[4]
+                )
+
+                _u = rng.random()            # this proposal's acceptance draw, in the chain's order
+                _cands.append((sf, base, params_eval, params_k, which, _u,
+                               rng.bit_generator.state if _j + 1 < _kb else None))
+            _tot = _batch.run(_cands, d_syn_gpu)
+            _pre = []                        # CPU terms while the device works
+            for _j in range(min(_batch_ncpu, _kb)):
+                sf, base, params_eval, params_k, which, _u, _rst = _cands[_j]
+                f_prop_wave = 0.0
+                # Static GNSS: only slip (which=0) and rake (which=1) change the static prediction
+                if static_gnss is not None and which <= 1:
+                    d_static_prop = d_static + static_gnss_delta(sf, x[base+0], x[base+1], params_k[0], params_k[1], static_gnss)
+                    f_prop_static = compute_static_gnss_misfit(d_static_prop, static_gnss)
+                else:
+                    d_static_prop = d_static
+                    f_prop_static = f_static
+                # Regularization on proposed x (apply params_k into a shallow copy)
+                if REGULARIZE:
+                    x_prop = x.copy()
+                    x_prop[base+0] = params_k[0]
+                    x_prop[base+1] = params_k[1]
+                    x_prop[base+2] = params_k[2]
+                    x_prop[base+3] = params_k[3]
+                    x_prop[4*N_SUBFAULTS + sf] = params_k[4]
+                    reg_prop = compute_regularization_terms(x_prop)
+                    f_prop = float(f_prop_wave) + f_prop_static + reg_prop['total']
+                else:
+                    f_prop = float(f_prop_wave) + f_prop_static
+                _pre.append((d_static_prop, f_prop_static, reg_prop if REGULARIZE else None))
+            _vals = _tot.get()               # the one read of the batch
+            for _j in range(_kb):
+                sf, base, params_eval, params_k, which, _u, _rst = _cands[_j]
+                total_moves += 1
+                f_prop_wave = _vals[_j]
+                if _j < len(_pre):
+                    d_static_prop, f_prop_static, reg_prop = _pre[_j]
+                    if REGULARIZE:
+                        f_prop = float(f_prop_wave) + f_prop_static + reg_prop['total']
+                    else:
+                        f_prop = float(f_prop_wave) + f_prop_static
+                else:
+                    # Static GNSS: only slip (which=0) and rake (which=1) change the static prediction
+                    if static_gnss is not None and which <= 1:
+                        d_static_prop = d_static + static_gnss_delta(sf, x[base+0], x[base+1], params_k[0], params_k[1], static_gnss)
+                        f_prop_static = compute_static_gnss_misfit(d_static_prop, static_gnss)
+                    else:
+                        d_static_prop = d_static
+                        f_prop_static = f_static
+                    # Regularization on proposed x (apply params_k into a shallow copy)
+                    if REGULARIZE:
+                        x_prop = x.copy()
+                        x_prop[base+0] = params_k[0]
+                        x_prop[base+1] = params_k[1]
+                        x_prop[base+2] = params_k[2]
+                        x_prop[base+3] = params_k[3]
+                        x_prop[4*N_SUBFAULTS + sf] = params_k[4]
+                        reg_prop = compute_regularization_terms(x_prop)
+                        f_prop = float(f_prop_wave) + f_prop_static + reg_prop['total']
+                    else:
+                        f_prop = float(f_prop_wave) + f_prop_static
+                dE = f_prop - f_curr
+
+                # Acceptance
+                accept = False
+                if ACCEPTANCE_MODE == 'metropolis':
+                    if dE <= 0:
+                        accept = True
+                    else:
+                        accept = (rng.random() < math.exp(-dE / T))
+                else:  # heatbath-like (logistic), compute stably
+                    z = dE / max(T, 1e-300)
+                    p = _logistic01(z)
+                    accept = (_u < p)
+
+                if dE > 0:
+                    uphill_prop += 1
+                else:
+                    downhill_prop += 1
+
+                if accept:
+                    # Commit update
+                    x[base+0] = params_k[0]
+                    x[base+1] = params_k[1]
+                    x[base+2] = params_k[2]
+                    x[base+3] = params_k[3]
+                    x[4*N_SUBFAULTS + sf] = params_k[4]
+                    if gpu_enabled:
+                        _batch.commit(_j, contribs_gpu[sf], d_syn_gpu)     # in place
+                        d_syn_f = d_syn_gpu
+                    else:
+                        contribs[sf] = contrib_new
+                        d_syn = d_syn_prop
+                        d_syn_f = d_syn_prop_f
+                    d_static = d_static_prop
+                    f_static = f_prop_static
+                    # Update current reg if enabled
+                    if REGULARIZE:
+                        reg = reg_prop
+                    f_curr = f_prop
+                    # Track best
+                    if f_curr < f_best:
+                        f_best = f_curr
+                        x_best = x.copy()
+                    # Count accepted moves for diagnostics
+                    accepted_this_temp += 1
+                    if dE > 0:
+                        uphill_acc += 1
+                    else:
+                        downhill_acc += 1
+                if accept:
+                    # the later proposals of this batch were made for the old state: drop them and their draws
+                    if _rst is not None:
+                        rng.bit_generator.state = _rst
+                    break
+            _bi += _j + 1
+        for inner in range(INNER_PER_TEMP if _batch is None else 0):
             total_moves += 1
             # Pick random subfault and parameter index (0..4)
             sf = rng.integers(0, N_SUBFAULTS)
@@ -2751,6 +3083,8 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                         d_syn_gpu = cp.sum(cp.stack(contribs_gpu, axis=0), axis=0, dtype=cp.float64)
                         if _fast is not None:
                             contribs_gpu = [cp.ascontiguousarray(c, dtype=_fast.rt).reshape(-1) for c in contribs_gpu]
+                            if _batch is not None:
+                                contribs_gpu = _batch.adopt(contribs_gpu)
                             d_syn_gpu = cp.array(d_syn_gpu, dtype=_fast.rt, order='C').reshape(-1)
                         d_syn_f = d_syn_gpu
                     else:
