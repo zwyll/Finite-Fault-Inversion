@@ -2201,7 +2201,8 @@ class _FastNative:
     through the BLAS routine numpy itself calls. Floating-point contraction is off. A self-test at start compares
     proposals, kernel rows, GNSS and regularisation terms and decisions with the engine's Python functions bit for
     bit; if the library cannot be built or any value differs, the engine says so and keeps the Python path.
-    The C source is compiled once with the C compiler (CC or gcc) into the run directory."""
+    The C source is compiled once into the run directory with the first C compiler that builds it: CC, then gcc,
+    then cc."""
 
     _FIELDS = [
         ('long', 'N'), ('long', 'K'), ('long', 'NP'),
@@ -2487,27 +2488,34 @@ long fn_decide(ctx_t *c, long kb) {
         cdecl = {'long': 'long', 'double': 'double', 'double*': 'double *', 'long*': 'long *', 'void*': 'void *',
                  'uint64_t': 'uint64_t', 'uint64_t*': 'uint64_t *'}
         src = cls._CSRC.replace('@FIELDS@', '\n'.join(f'  {cdecl[t]} {n};' for t, n in cls._FIELDS))
-        cc = os.environ.get('CC') or 'gcc'
         flags = ['-O2', '-shared', '-fPIC', '-ffp-contract=off', '-fno-builtin', '-fno-fast-math']
-        tag = hashlib.sha1((src + cc + ' '.join(flags)).encode()).hexdigest()[:12]
-        so = os.path.abspath(f'fast_native_{tag}.so')
-        if not os.path.exists(so):
+        failed = []
+        for cc in dict.fromkeys(c for c in (os.environ.get('CC'), 'gcc', 'cc') if c):   # CC may be a compiler without these flags
+            tag = hashlib.sha1((src + cc + ' '.join(flags)).encode()).hexdigest()[:12]
+            so = os.path.abspath(f'fast_native_{tag}.so')
+            if os.path.exists(so):
+                break
             csrc = os.path.abspath(f'fast_native_{tag}_{os.getpid()}.c'); tmp = so + f'.{os.getpid()}.tmp'
             with open(csrc, 'w') as fh:
                 fh.write(src)
             try:
                 subprocess.run([cc, *flags, '-o', tmp, csrc, '-lm'], check=True, capture_output=True, text=True)
                 os.replace(tmp, so)
+                break
+            except (OSError, subprocess.CalledProcessError) as e:
+                failed.append(f"{cc}: {' '.join(str(getattr(e, 'stderr', None) or e).split())[:120]}")
             finally:
                 for f in (csrc, tmp):
                     if os.path.exists(f):
                         os.remove(f)
+        else:
+            raise RuntimeError('no C compiler built the source (' + '; '.join(failed) + ')')
         lib = ctypes.CDLL(so)
         for nm in ('fn_gen', 'fn_terms', 'fn_decide'):
             f = getattr(lib, nm); f.argtypes = (ctypes.c_void_p, ctypes.c_long); f.restype = ctypes.c_long
         cmap = {'long': ctypes.c_long, 'double': ctypes.c_double, 'uint64_t': ctypes.c_uint64}
         Ctx = type('_FastNativeCtx', (ctypes.Structure,), {'_fields_': [(n, cmap.get(t, ctypes.c_void_p)) for t, n in cls._FIELDS]})
-        return lib, Ctx, os.path.basename(so)
+        return lib, Ctx, f'{os.path.basename(so)}, built with {cc}'
 
     @staticmethod
     def _find_ddot():
