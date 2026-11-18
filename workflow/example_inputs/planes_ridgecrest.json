@@ -1,0 +1,13 @@
+{
+ "_comment": "Receiver planes for the Ridgecrest reciprocity kernels (2026-11-09), from the SCEC CFM 5.3.2 surfaces (Fault_geometry/cfm_ridgecrest_summary.csv, segment_profile.py). Conventions of make_reciprocity_cases.py plane_patches: ix along strike (1 = start of the strike direction), iy down dip (1 = top row); the anchor hypocentre sits at the centre of cell (hypo_ix, hypo_iy); top_edge_depth_km slides the plane along dip so the top row starts at that depth. hypo_ix may lie outside 1..nx (ellf_nw: cell 10 of a 9-cell plane is the hypocentre cell, so the plane starts one cell NW of the hypocentre and does not overlap ellf_se, whose cell 15 is the hypocentre cell). One GF set serves both events: the M7.1 uses ellf_nw + ellf_se (+ sllf to test cross-fault slip), the M6.4 uses sllf + the NW part of ellf_se. Receiver spacing 2.5 km; aggregate to 5 km patches for the M7.1 inversion band.",
+ "hypocentre": {"lat": 35.7695, "lon": -117.5993, "depth_km": 8.0, "source": "ci38457511 (SCSN), M7.1 2019-07-06 03:19:53.04"},
+ "hypocentre_m64": {"lat": 35.7053, "lon": -117.5038, "depth_km": 10.5, "source": "ci38443183 (SCSN), M6.4 2019-07-04 17:33:49.0"},
+ "planes": [
+  {"name": "ellf_nw", "description": "Eastern Little Lake fault NW of the M7.1 hypocentre: CFM strike 134-139, dips 84 SW (dip dir 223-228); 9 x 6 cells of 2.5 km = 22.5 km along strike (1.25-23.75 km NW of the hypocentre) x 15 km down dip (to 14.9 km depth)",
+   "anchor": "hypocentre", "strike_deg": 136.0, "dip_deg": 84.0, "nx": 9, "ny": 6, "dx_km": 2.5, "dy_km": 2.5, "hypo_ix": 10, "hypo_iy": 4, "top_edge_depth_km": 0.0, "rake_deg": 180.0},
+  {"name": "ellf_se", "description": "Eastern Little Lake fault from the M7.1 hypocentre to the SE end: CFM strike 303-329 (mean 316), dips 78-84 NE (dip dir 40-59); 15 x 6 cells of 2.5 km = 37.5 km (1.25 km NW to 36.25 km SE of the hypocentre) x 15 km down dip; the M6.4 hypocentre lies on it ~9 km SE",
+   "anchor": "hypocentre", "strike_deg": 316.0, "dip_deg": 80.0, "nx": 15, "ny": 6, "dx_km": 2.5, "dy_km": 2.5, "hypo_ix": 15, "hypo_iy": 4, "top_edge_depth_km": 0.0, "rake_deg": 180.0},
+  {"name": "sllf", "description": "Southern Little Lake fault (M6.4): CFM strike 215-224 (mean 221), dips 84-87 NW (dip dir 309-313); 10 x 6 cells of 2.5 km = 25 km (3.75 km NE to 21.25 km SW of the M6.4 hypocentre) x 15 km down dip; left-lateral",
+   "anchor": "hypocentre_m64", "strike_deg": 221.0, "dip_deg": 85.0, "nx": 10, "ny": 6, "dx_km": 2.5, "dy_km": 2.5, "hypo_ix": 2, "hypo_iy": 5, "top_edge_depth_km": 0.0, "rake_deg": 0.0}
+ ]
+}

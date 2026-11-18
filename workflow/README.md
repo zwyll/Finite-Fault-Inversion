@@ -28,3 +28,42 @@ python broadband/check_lf_consistency.py ...   # cc >= 0.93 against the coarse m
 
 Cluster paths: the Slurm and staging scripts use `$SCRATCH` (TACC's per-user scratch variable) and `<user>@staff.horizon…`;
 `#SBATCH --chdir=/scratch/<group>/<user>/…` lines must be edited by hand because Slurm does not expand variables there.
+
+## Faults with several planes (2019 Ridgecrest)
+
+The engine at the root of the repository smooths slip and rupture velocity on one rectangular grid. The inversions of
+the 2019 Ridgecrest Mw 6.4 and Mw 7.1 earthquakes use three planes (two planes of the mainshock fault that join end to
+end, and a cross plane), and the code for that is in two scripts of `inversion/`, copied from the (local-only)
+Ridgecrest2019 workspace:
+
+| file | what it does |
+|---|---|
+| `inversion/assemble_multiplane.py` | joins the per-plane kernel libraries (`hercules_gf/assemble_gf.py --plane <name>`) into one library with one patch list; writes the patch table with plane id, strike and dip per patch (`fault_model.txt`), the straight-line distance from the hypocentre of each event to every patch (`subfault_distances_<event>.txt`), and the smoothing graph `neighbours.json` |
+| `inversion/make_ridgecrest_inversion.py` | derives the multi-plane engine variant: `make_hualien_inversion.py` first, then per-patch strike and dip, rake bounds per plane (rake prior of the plane ± `RAKE_HALF_WIDTH_DEG`, or `RAKE_BOUNDS_BY_PLANE`), planes held at zero slip (`PLANES_FIXED_ZERO`), and smoothing on the graph instead of the grid |
+| `example_inputs/planes_ridgecrest.json` | the three planes and the two hypocentres |
+| `example_inputs/neighbours_ridgecrest.json` | the graph of the 204 patches: 362 neighbour pairs (356 inside the planes, 6 across the junction of `ellf_nw` and `ellf_se`), the number of missing neighbours per patch (92 in total) and 316 triplets |
+| `example_inputs/run_config_m71_run02.json`, `run_config_m64_run04.json` | settings of the two reference inversions (the Mw 6.4 holds plane 0, `ellf_nw`, at zero slip) |
+
+Smoothing on the graph: the slip term is the mean squared slip difference over the neighbour pairs, plus one squared
+slip per missing neighbour (a side at the edge of a plane is compared with zero slip); the rupture-velocity term is the
+mean of the squared pair differences and of the squared second differences over the triplets, with no edge condition.
+Planes named with `--junctions a:b` are linked row by row at their nearest ends: the pairs enter the graph, the triplets
+continue across the junction, and those sides carry no zero-slip condition. A plane that is not named in a junction
+keeps the zero-slip condition on all four sides.
+
+Engine version: the two derivation scripts replace exact text of the engine and apply to the engine of commits
+`2df23a2` to `5e12627`. With the engine of `2df23a2` the output of `make_ridgecrest_inversion.py` is identical, byte for
+byte, to the engine file that ran the Ridgecrest inversions:
+
+```bash
+git show 2df23a2:sa_inversion_heatbath_GPU_MPI_v2.py > engine_2df23a2.py
+python inversion/make_ridgecrest_inversion.py --src engine_2df23a2.py --dst sa_inversion_ridgecrest2019.py
+```
+
+They do not yet apply to the current engine: the commits after that (from `50ad2af` on) changed the Green's-function
+prefilter loop and added a proposal site, which two replacements of `make_hualien_inversion.py` no longer match. The
+compiled host path of the current engine (`FAST_CPU_NATIVE`) already reads the same graph (`_GRAPH`).
+
+Not in this directory: the Ridgecrest versions of the kernel scripts (`make_reciprocity_cases.py` for a rotated domain
+with planes read from a JSON file, `assemble_gf.py` with a hypocentre cell outside the plane) and the record processing
+for the networks CI, NP and CE.
