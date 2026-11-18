@@ -8,7 +8,40 @@ The repository has two parts:
 | path | contents |
 |---|---|
 | `sa_inversion_heatbath_GPU_MPI_v2.py` | the engine. One file, the same for every earthquake: nothing in it is specific to an event |
-| `Examples/` | everything that is specific to an event: the scripts, run configurations and small inputs of the 2019 Ridgecrest (Mw 6.4 and Mw 7.1, three fault planes) and 2024 Hualien (Mw 7.4, one plane) inversions, the workflow document, and the inputs of the first test case |
+| `Examples/` | a synthetic test case that runs from the repository alone (`Examples/Synthetic`), and everything that is specific to an event: the scripts, run configurations and small inputs of the 2019 Ridgecrest (Mw 6.4 and Mw 7.1, three fault planes) and 2024 Hualien (Mw 7.4, one plane) inversions, the workflow document, and the inputs of the first test case |
+
+## Installation
+
+The engine is one Python file and needs no installation of its own. It needs Python 3 with NumPy and SciPy, and
+CuPy for the GPU path:
+
+```bash
+git clone https://github.com/zwyll/Finite-Fault-Inversion.git
+cd Finite-Fault-Inversion
+python -m venv venv
+source venv/bin/activate
+pip install numpy scipy
+pip install cupy-cuda12x    # the CuPy package of your CUDA version, see https://docs.cupy.dev/en/stable/install.html
+pip install mpi4py          # optional: replica exchange with MPI
+```
+
+Without CuPy, or with `"USE_GPU_FORWARD": false`, the engine runs on the CPU. That is enough for the test case
+below; the inversions of the paper need a GPU to finish in seconds to minutes.
+
+## Quick test
+
+`Examples/Synthetic` holds a small inversion with a known answer. It needs no external data and takes about
+15 s on a GPU and 30 s on a CPU:
+
+```bash
+cd Examples/Synthetic
+python make_synthetic_case.py          # writes the run directory run/ (kernels, records, settings)
+cd run
+python ../../../sa_inversion_heatbath_GPU_MPI_v2.py
+python ../check_result.py              # compares the result with the true rupture; ends with SYNTHETIC TEST: PASS
+```
+
+`Examples/Synthetic/README.md` describes the case, the expected output and what the check measures.
 
 ## Running an inversion
 
@@ -60,11 +93,16 @@ batch size and on every machine tested. `FAST_CPU_NATIVE` builds a small C libra
 ## Requirements
 
 Python 3 with NumPy, SciPy and CuPy; an NVIDIA GPU with CUDA. Optional: a C compiler (`FAST_CPU_NATIVE`) and mpi4py
-(replica exchange). Tested with Python 3.12, NumPy 2.5, SciPy 1.18, CuPy 14.2 and gcc 14.3.
+(replica exchange). Tested with Python 3.12, NumPy 2.5, SciPy 1.18, CuPy 14.2 and gcc 14.3. The engine also runs on
+the CPU, without CuPy (`FAST_CPU_MOVE`); see Installation.
+
+Memory: the kernel matrix is held in host memory, and a copy of it on the device on the GPU path. The matrix has
+4.5 to 7 GB for the examples of the paper and 17 MB for the synthetic test case.
 
 ## Examples
 
-`Examples/README.md` lists the cases. Each example gives the run configuration of its reference inversion and of the
+`Examples/README.md` lists the cases. `Examples/Synthetic` is the test case of the section Quick test. Each of the
+other examples gives the run configuration of its reference inversion and of the
 timed run, the small input files that define the fault, and the scripts that prepare the kernels and the data.
 
 ## License

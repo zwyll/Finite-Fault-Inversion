@@ -1,0 +1,31 @@
+run_config.json applied: INITIAL_MODEL=zero, INITIAL_RISE_S=1.5, INITIAL_VRUP_MPS=2500.0, SMOOTH_BASELINE_MODE=fixed, SLIP_SMOOTH_REF=0.25, RUP_SMOOTH_REF=62500.0, LAMBDA_SLIP=2.0, LAMBDA_RUP=5.0, LAMBDA_MOMENT=10.0, MOMENT_TARGET=1.6527e+19, SLIP_BOUNDS=[0.0, 4.0], RAKE_BOUNDS=[-25.0, 65.0], T1_BOUNDS=[0.25, 1.5], T2_BOUNDS=[0.25, 1.5], V_RUP_MIN=1.5, V_RUP_MAX=3.5, HIGHPASS_CUTOFF_HZ=0.05, LOWPASS_CUTOFF_HZ=0.25, FROZEN_PARAMS=['t1', 't2'], RISE_TIME_MODE=slip_scaled, RISE_SCALE_S=1.5, RISE_MIN_S=0.5, RISE_MAX_S=3.0, AMP_MISFIT_WEIGHT=2.0, AMP_MISFIT_BANDS_HZ=[0.05, 0.1, 0.15, 0.25], PATCH_SMEAR_KM=6.0, USE_STATIC_GNSS=True, STATIC_GNSS_WEIGHT=150.0, STATIC_GNSS_USE_VERTICAL=True, STATIC_GNSS_MIN_SIGMA=0.002, RNG_SEED=1, MAX_OUTER=200, INNER_PER_TEMP=600, CHECKPOINT_BASENAME=synthetic_model, FAST_GPU_MOVE=True, FAST_CPU_MOVE=True
+Moment constraint uses per-patch mu*area from mu_area.npy (mu 3.23e+10-3.23e+10 Pa)
+Pre-filtering Green's functions (0.05-0.25 Hz, order 4, zero-phase)...
+Green's functions filtered.
+
+synthetic test: synthetic_model.txt against the true rupture of fault_model.txt
+  true slip (m), 6 patches along strike x 3 down dip:
+     0.07  0.23  0.76  1.45  1.23  0.45
+     0.55  0.84  1.17  1.98  1.67  0.62
+     0.65  0.82  0.48  0.58  0.48  0.18
+  recovered slip (m):
+     0.16  0.36  0.74  1.47  1.43  0.45
+     0.43  0.73  1.20  1.60  1.38  0.68
+     0.54  0.99  0.54  0.89  0.75  0.11
+  moment: true 1.653e+19 N m (Mw 6.75), recovered 1.681e+19 N m (Mw 6.75)
+  peak slip: true 1.98 m, recovered 1.60 m
+  mean rake: true 21.3 deg, recovered 21.2 deg; single patches differ from the truth by 16.1 deg (slip-weighted mean, for information)
+  median zero-lag correlation of the 36 traces: 0.984
+
+  measure                                 value   limit   result
+  slip correlation                        0.941   >=  0.800  ok
+  moment error                             1.7%   <=  10.0%  ok
+  peak-slip error                         19.3%   <=  35.0%  ok
+  mean-rake error (deg)                     0.1   <=    5.0  ok
+  rupture-time error, rms (s)              0.21   <=   0.50  ok
+  variance reduction, records             0.965   >=  0.900  ok
+  variance reduction, static offsets      0.998   >=  0.980  ok
+
+  md5 of synthetic_model.txt: 0fa456c4659971bce8518ceab0834aba
+
+SYNTHETIC TEST: PASS
