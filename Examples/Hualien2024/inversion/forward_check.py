@@ -2,7 +2,7 @@
 """
 End-to-end check of the Hualien 2024 inversion inputs: push the USGS finite-fault model
 (fault_model.txt: slip, rake, rise/fall times, rupture times) through the inversion code's own
-forward operator (sa_inversion_hualien2024.py: station selection, band-pass, STF, rake mixing,
+forward operator (sa_inversion_heatbath_GPU_MPI_v2.py: station selection, band-pass, STF, rake mixing,
 rupture-time shifts) and compare the synthetic velocities with the processed TSMIP records.
 
 Reports per station: variance reduction, max normalised cross-correlation and its lag (+ = synthetic EARLY, − = synthetic
@@ -22,7 +22,9 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.chdir(HERE)
 sys.path.insert(0, HERE)
-import sa_inversion_hualien2024 as sa  # noqa: E402
+sys.path.insert(1, os.environ.get("FFI_ENGINE_DIR") or os.path.abspath(os.path.join(HERE, "..", "..", "..")))  # the engine: next to this script,
+# in $FFI_ENGINE_DIR, or at the root of the repository when the script runs in place
+import sa_inversion_heatbath_GPU_MPI_v2 as sa  # noqa: E402
 
 
 def xcorr_lag(o, s, max_lag):

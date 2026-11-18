@@ -1,0 +1,28 @@
+{
+ "_comment": "Settings that were the defaults of the engine before it was made generic (first upload, 2018 Hualien test case). The kernel matrix of this case is not in the repository.",
+ "N_SUBFAULTS": 190,
+ "N_STATIONS": 6,
+ "N_COMPONENTS": 3,
+ "DT": 0.012,
+ "N_POINTS": 7500,
+ "GRID_NX": 19,
+ "GRID_NY": 10,
+ "OBSERVED_VELOCITY_FILE": "Velocity_Record_Hualien2018_GF_90sec_inverse.txt",
+ "SLIP_BOUNDS": [
+  0.0,
+  2.5
+ ],
+ "T1_BOUNDS": [
+  0.1,
+  5.0
+ ],
+ "T2_BOUNDS": [
+  0.1,
+  5.0
+ ],
+ "MOMENT_TARGET": 5e+18,
+ "RIGIDITY_PA": 30000000000.0,
+ "SUBFAULT_LENGTH_KM": 2,
+ "SUBFAULT_WIDTH_KM": 2,
+ "CHECKPOINT_BASENAME": "final_model_sa_1hz"
+}

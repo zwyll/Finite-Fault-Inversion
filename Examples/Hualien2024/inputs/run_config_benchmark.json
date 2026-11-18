@@ -1,0 +1,62 @@
+{
+ "_comment": "Timed run of the 2024 Hualien Mw 7.4 case: settings of the reference inversion with the fast move path in single precision, WISP-style moves (all free parameters of a patch per move, steps of adaptive simulated annealing), 2263 proposals per temperature step, batches of 6 proposals per kernel launch and the compiled host path",
+ "INITIAL_MODEL": "zero",
+ "INITIAL_RISE_S": 2.0,
+ "INITIAL_VRUP_MPS": 2500.0,
+ "SMOOTH_BASELINE_MODE": "fixed",
+ "SLIP_SMOOTH_REF": 0.25,
+ "RUP_SMOOTH_REF": 62500.0,
+ "LAMBDA_SLIP": 15.0,
+ "LAMBDA_RUP": 30.0,
+ "LAMBDA_MOMENT": 10.0,
+ "MOMENT_TARGET": 1.44e+20,
+ "SLIP_BOUNDS": [
+  0.0,
+  4.0
+ ],
+ "RAKE_BOUNDS": [
+  30.0,
+  130.0
+ ],
+ "T1_BOUNDS": [
+  0.25,
+  2.0
+ ],
+ "T2_BOUNDS": [
+  0.25,
+  2.0
+ ],
+ "V_RUP_MIN": 1.5,
+ "V_RUP_MAX": 3.5,
+ "HIGHPASS_CUTOFF_HZ": 0.05,
+ "LOWPASS_CUTOFF_HZ": 0.25,
+ "CHECKPOINT_BASENAME": "benchmark_model",
+ "USE_STATIC_GNSS": true,
+ "STATIC_GNSS_WEIGHT": 150.0,
+ "STATIC_GNSS_USE_VERTICAL": true,
+ "STATIC_GNSS_MIN_SIGMA": 0.005,
+ "RNG_SEED": 1,
+ "FROZEN_PARAMS": [
+  "t1",
+  "t2"
+ ],
+ "RISE_TIME_MODE": "slip_scaled",
+ "RISE_SCALE_S": 2.0,
+ "AMP_MISFIT_WEIGHT": 2.0,
+ "AMP_MISFIT_BANDS_HZ": [
+  0.05,
+  0.1,
+  0.15,
+  0.25
+ ],
+ "PATCH_SMEAR_KM": 7.0,
+ "FAST_GPU_MOVE": true,
+ "FAST_GPU_DTYPE": "float32",
+ "INNER_PER_TEMP": 2263,
+ "MOVE_ALL_PARAMS": true,
+ "MOVE_STEP_MODE": "asa",
+ "PREFILTER_THREADS": 3,
+ "FAST_GPU_BATCH": 6,
+ "FAST_GPU_BATCH_CPU": 1,
+ "FAST_CPU_NATIVE": true
+}

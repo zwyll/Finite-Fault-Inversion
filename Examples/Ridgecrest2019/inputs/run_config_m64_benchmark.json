@@ -1,5 +1,5 @@
 {
- "_comment": "m64_run04 (Horizon, 11-10 afternoon CST): identical to m64_run02 (0.05-0.25 Hz, ellf_nw fixed at zero) except that CI.Q0072 (clock offset about +2.5 s in both events) and CI.Q0056 (poor record, cc < 0.6, inconsistent lags) are excluded: 46 stations; seed 1",
+ "_comment": "Timed run of the 2019 Ridgecrest Mw 6.4 case: settings of the reference inversion with the fast move path in single precision, WISP-style moves (all free parameters of a patch per move, steps of adaptive simulated annealing), 1396 proposals per temperature step, batches of 6 proposals per kernel launch and the compiled host path",
  "INITIAL_MODEL": "zero",
  "INITIAL_RISE_S": 1.0,
  "INITIAL_VRUP_MPS": 2500.0,
@@ -32,7 +32,7 @@
  "HIGHPASS_CUTOFF_HZ": 0.05,
  "LOWPASS_CUTOFF_HZ": 0.25,
  "SUBFAULT_DISTANCES_FILE": "subfault_distances_m64.txt",
- "CHECKPOINT_BASENAME": "m64_run04_model",
+ "CHECKPOINT_BASENAME": "benchmark_model",
  "USE_STATIC_GNSS": true,
  "STATIC_GNSS_WEIGHT": 100.0,
  "STATIC_GNSS_USE_VERTICAL": true,
@@ -53,5 +53,14 @@
   0.15,
   0.25
  ],
- "PATCH_SMEAR_KM": 2.5
+ "PATCH_SMEAR_KM": 2.5,
+ "FAST_GPU_MOVE": true,
+ "FAST_GPU_DTYPE": "float32",
+ "INNER_PER_TEMP": 1396,
+ "MOVE_ALL_PARAMS": true,
+ "MOVE_STEP_MODE": "asa",
+ "PREFILTER_THREADS": 3,
+ "FAST_GPU_BATCH": 6,
+ "FAST_GPU_BATCH_CPU": 1,
+ "FAST_CPU_NATIVE": true
 }

@@ -1,36 +1,54 @@
 """
-Replica Exchange Parallel Tempering Simulated Annealing for finite-fault inversion.
-- MPI-parallelized with multiple temperature replicas running simultaneously
-- Periodic exchanges between adjacent temperature chains for improved sampling
-- Updates parameters one at a time (per subfault), caching per-subfault contributions
-  and using fast residual updates: SSR_new = SSR_old - 2 r·Δ + ||Δ||^2
-- Parameters per subfault: slip [m], rake [deg], T1 [s], T2 [s], rupture velocity [m/s]
-- Forward model: linear combination of SS and DS Green's functions with rake mixing,
-  convolved with a sinusoidal STF (T1/T2); rupture velocity is converted to time via
-  distance/velocity before shifting the STF.
+Simulated annealing for kinematic finite-fault inversion with the heat-bath rule, on a GPU; optional replica exchange
+between temperatures with MPI.
 
-Inputs (same directory):
-- green_functions_matrix.npy
-- Velocity_Record_Ruisui2013_GF.txt
-- subfault_distances.txt (skiprows=2)
-- fault_model.txt (optional, for saving strike/dip)
-- static_gnss_offsets.txt + static_gnss_green_functions.npy (only when USE_STATIC_GNSS=True;
-  format in load_static_gnss)
+One engine serves all earthquakes. Nothing in this file is specific to an event: the data layout and the settings of
+a run are read from the run directory, from which the engine is started.
+
+Files of the run directory (the names are settings, *_FILE):
+- run_config.json                  settings of the run, JSON {"NAME": value}. Any upper-case setting of this file can be
+                                   given; names that start with "_" are comments. Optional.
+- kernel_manifest.json             Green's-function library: number of patches, stations, components and samples,
+                                   sampling interval, patch grid and patch size (the data layout), station order,
+                                   patches without kernels. The layout can also be given in run_config.json
+                                   (N_SUBFAULTS, N_STATIONS, N_COMPONENTS, DT, N_POINTS, GRID_NX, GRID_NY).
+- green_functions_matrix_1hz.npy   kernels, shape (n_traces * N_POINTS, 2 * N_SUBFAULTS): one strike-slip and one
+                                   dip-slip column per patch
+- obs_velocity_raw.txt             observed velocity, shape (n_traces * N_POINTS,)
+- subfault_distances.txt           distance [m] from the hypocentre to every patch (two header lines)
+- fault_model.txt                  patch table, 14 header lines; columns index lon lat depth ix iy slip rake t_rup
+                                   t_rise t_fall and, for a fault with several planes, plane_id strike dip
+- optional: excluded_stations.txt (stations dropped at load time), mu_area.npy (rigidity x area per patch, for the
+  moment), neighbours.json (smoothing graph of a fault with several planes), static_gnss_offsets.txt and
+  static_gnss_green_functions.npy (USE_STATIC_GNSS; format in load_static_gnss)
+
+Model and search:
+- Parameters per patch: slip [m], rake [deg], T1 [s], T2 [s], rupture velocity [m/s]
+- Forward model: linear combination of the strike-slip and dip-slip kernels with rake mixing, convolved with an
+  asymmetric cosine slip-rate function (T1/T2); the rupture velocity is converted to an onset time through
+  distance / velocity
+- One proposal changes one patch; the per-patch contributions are cached and the misfit is updated incrementally
+- Acceptance: 'heatbath' (logistic 1/(1+exp(dE/T))) or 'metropolis'
+- With MPI, every rank runs one temperature and neighbouring temperatures exchange models periodically
+
+Options, all neutral by default (see the settings below and Examples/):
+- band-pass filter (HIGHPASS_CUTOFF_HZ), amplitude term (AMP_MISFIT_*), rupture filter within a patch
+  (PATCH_SMEAR_KM), static GNSS offsets (USE_STATIC_GNSS)
+- start from zero slip or from a model file (INITIAL_MODEL), parameter types that are not searched (FROZEN_PARAMS),
+  rise time tied to slip (RISE_TIME_MODE), fixed smoothing references (SMOOTH_BASELINE_MODE)
+- faults with several planes: strike and dip per patch, rake bounds per plane (RAKE_PER_PATCH), planes held at zero
+  slip (PLANES_FIXED_ZERO), smoothing on a neighbour graph (NEIGHBOURS_FILE) instead of one rectangular grid
+- fast move paths (FAST_GPU_MOVE, FAST_GPU_LAZY, FAST_GPU_BATCH, FAST_CPU_NATIVE) and WISP-style moves
+  (MOVE_ALL_PARAMS, MOVE_STEP_MODE)
 
 Outputs:
-- final_model_sa_rank{N}.txt (one per MPI rank)
-- final_model_sa_best.txt (globally best model, from rank 0)
-- *_static_gnss_fit.txt (observed vs predicted offsets, when USE_STATIC_GNSS=True)
+- <CHECKPOINT_BASENAME>.txt (best model), <CHECKPOINT_BASENAME>_rank{N}.txt (one per MPI rank),
+  <CHECKPOINT_BASENAME>_best.txt (best of all ranks), checkpoints during the run
+- *_static_gnss_fit.txt (observed and predicted offsets, with USE_STATIC_GNSS)
 
-MPI Usage:
-    mpirun -np 8 python sa_inversion_heatbath_GPU_MPI.py
-    
-    Each rank runs SA at a different temperature, with periodic swaps between adjacent temps.
-
-Notes:
-- Replica exchange improves exploration and convergence vs single-chain SA
-- Number of MPI ranks = number of temperature replicas
-- Acceptance mode selectable: 'metropolis' or 'heatbath' (logistic 1/(1+exp(ΔE/T))).
+Usage, from the run directory:
+    python /path/to/sa_inversion_heatbath_GPU_MPI_v2.py
+    mpirun -np 8 python /path/to/sa_inversion_heatbath_GPU_MPI_v2.py     # eight temperatures with replica exchange
 """
 import math
 import os
@@ -38,7 +56,7 @@ import sys
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.signal import butter, filtfilt
+from scipy.signal import butter, filtfilt, sosfiltfilt
 
 try:
     from mpi4py import MPI
@@ -52,25 +70,92 @@ except ImportError:
 # Input file paths (centralized)
 # -----------------
 GREEN_FUNCTIONS_FILE = "green_functions_matrix_1hz.npy"          # shape: (n_traces*N_POINTS, 2*N_SUBFAULTS)
-OBSERVED_VELOCITY_FILE = "Velocity_Record_Hualien2018_GF_90sec_inverse.txt" # shape: (n_traces*N_POINTS,)
+OBSERVED_VELOCITY_FILE = "obs_velocity_raw.txt"            # shape: (n_traces*N_POINTS,)
 SUBFAULT_DISTANCES_FILE = "subfault_distances.txt"           # skiprows=2
 FAULT_GEOMETRY_FILE = "fault_model.txt"                      # optional, strike/dip + geometry
+STATION_ORDER_FILE = "kernel_manifest.json"                  # kernel manifest: data layout, station_order of the kernel rows
+RUN_CONFIG_FILE = "run_config.json"                          # optional settings of the run, JSON {"NAME": value}
+
+
+def _read_run_config():
+    """Settings of the run from RUN_CONFIG_FILE. Names that start with "_" are comments."""
+    if not os.path.exists(RUN_CONFIG_FILE):
+        return {}
+    import json
+    with open(RUN_CONFIG_FILE) as fh:
+        return {k: v for k, v in json.load(fh).items() if not k.startswith("_")}
+
+
+_RUN_CONFIG = _read_run_config()
+STATION_ORDER_FILE = _RUN_CONFIG.get("STATION_ORDER_FILE", STATION_ORDER_FILE)   # read below, before the other settings
+FIXED_ZERO_SUBFAULTS_1BASED = []   # filled from kernel_manifest.json zero_columns_subfaults_1based (patches without kernels)
+
+
+def _load_fixed_zero_subfaults():
+    """Patches whose kernel columns are zero (outside the model) get slip bounds (0, 0)."""
+    global FIXED_ZERO_SUBFAULTS_1BASED
+    if os.path.exists(STATION_ORDER_FILE):
+        import json
+        with open(STATION_ORDER_FILE) as fh:
+            FIXED_ZERO_SUBFAULTS_1BASED = [int(i) for i in json.load(fh).get("zero_columns_subfaults_1based", [])]
+    return FIXED_ZERO_SUBFAULTS_1BASED
+
+
+_load_fixed_zero_subfaults()
+EXCLUDED_STATIONS_FILE = "excluded_stations.txt"             # one station name per line; dropped at load
+MU_AREA_FILE = "mu_area.npy"                                 # per-patch rigidity x area [N m / m], moment constraint
 STATIC_GNSS_DATA_FILE = "static_gnss_offsets.txt"            # used when USE_STATIC_GNSS=True
 STATIC_GNSS_GF_FILE = "static_gnss_green_functions.npy"      # shape: (3*n_gnss_stations, 2*N_SUBFAULTS)
 
 # -----------------
 # Configuration
 # -----------------
-N_SUBFAULTS = 190
-N_STATIONS = 6
-N_COMPONENTS = 3
-DT = 0.012
-N_POINTS = 7500
+_LAYOUT_KEYS = ('N_SUBFAULTS', 'N_STATIONS', 'N_COMPONENTS', 'DT', 'N_POINTS', 'GRID_NX', 'GRID_NY')
+
+
+def _read_layout():
+    """Data layout of the run: number of patches, stations, components and samples, sampling interval, patch grid
+    and patch size. Taken from RUN_CONFIG_FILE where given there, else from the kernel manifest (STATION_ORDER_FILE).
+    A fault with several planes has no single grid: GRID_NX x GRID_NY is then N_SUBFAULTS x 1 and is not used, the
+    smoothing works on the neighbour graph (NEIGHBOURS_FILE)."""
+    lay = {'N_COMPONENTS': 3}
+    if os.path.exists(STATION_ORDER_FILE):
+        import json
+        with open(STATION_ORDER_FILE) as fh:
+            man = json.load(fh)
+        for key, name in (('N_SUBFAULTS', 'n_subfaults'), ('N_STATIONS', 'n_stations'), ('N_COMPONENTS', 'n_components'),
+                          ('DT', 'dt_s'), ('N_POINTS', 'n_points')):
+            if man.get(name) is not None:
+                lay[key] = man[name]
+        grid = man.get('subfault_grid') or {}
+        if grid.get('nx_along_strike') and grid.get('ny_down_dip'):
+            lay['GRID_NX'], lay['GRID_NY'] = grid['nx_along_strike'], grid['ny_down_dip']
+        sizes = {(p.get('dx_km'), p.get('dy_km')) for p in ([man['plane_meta']] if man.get('plane_meta') else man.get('planes') or [])}
+        if len(sizes) == 1 and None not in next(iter(sizes)):
+            lay['SUBFAULT_LENGTH_KM'], lay['SUBFAULT_WIDTH_KM'] = next(iter(sizes))
+    for key in _LAYOUT_KEYS + ('SUBFAULT_LENGTH_KM', 'SUBFAULT_WIDTH_KM'):
+        if key in _RUN_CONFIG:
+            lay[key] = _RUN_CONFIG[key]
+    missing = [key for key in ('N_SUBFAULTS', 'N_STATIONS', 'DT', 'N_POINTS') if key not in lay]
+    if missing:
+        raise SystemExit(f'data layout not given: {", ".join(missing)}. Start the engine in a run directory that holds '
+                         f'{STATION_ORDER_FILE} (written with the kernels), or give these settings in {RUN_CONFIG_FILE}.')
+    if 'GRID_NX' not in lay or 'GRID_NY' not in lay:
+        lay['GRID_NX'], lay['GRID_NY'] = lay['N_SUBFAULTS'], 1
+    return lay
+
+
+_LAYOUT = _read_layout()
+N_SUBFAULTS = int(_LAYOUT['N_SUBFAULTS'])
+N_STATIONS = int(_LAYOUT['N_STATIONS'])          # kernel stations; reduced at load time by EXCLUDED_STATIONS_FILE
+N_COMPONENTS = int(_LAYOUT['N_COMPONENTS'])
+DT = float(_LAYOUT['DT'])
+N_POINTS = int(_LAYOUT['N_POINTS'])
 N_PAD = N_POINTS * 2
 
-# Grid (for smoothness). Override if not 16x10.
-GRID_NX = 19
-GRID_NY = 10
+# Patch grid of a single plane (for the smoothness terms); see _read_layout for several planes.
+GRID_NX = int(_LAYOUT['GRID_NX'])
+GRID_NY = int(_LAYOUT['GRID_NY'])
 assert GRID_NX * GRID_NY == N_SUBFAULTS, "GRID_NX*GRID_NY must equal N_SUBFAULTS"
 
 # Window and filtering
@@ -79,14 +164,15 @@ FS = 1.0 / DT
 NYQUIST = 0.5 * FS
 FILTER_ORDER = 4
 LOWPASS_CUTOFF_HZ = 1.0
+HIGHPASS_CUTOFF_HZ = 0.05          # band-pass low corner; 0/None = low-pass only
 USE_FILTER = True                  # Apply filtering. When True, G and d_obs are pre-filtered at startup
 NORMALIZE_TRACES = True
 
 # Bounds
-SLIP_BOUNDS = (0.0, 2.5)
+SLIP_BOUNDS = (0.0, 6.0)
 RAKE_BOUNDS = (-180.0, 180.0)
-T1_BOUNDS = (0.1, 5.0)
-T2_BOUNDS = (0.1, 5.0)
+T1_BOUNDS = (0.2, 8.0)
+T2_BOUNDS = (0.2, 8.0)
 V_RUP_MIN = 1.25  # km/s
 V_RUP_MAX = 3.75  # km/s
 
@@ -102,10 +188,10 @@ NORMALIZE_PENALTIES = True
 SECOND_ORDER_RUPTURE_SMOOTHING = True  # When True, add 2nd-order (curvature) smoothness for rupture velocity
 SMOOTH_BASELINE_EPS = 1e-12  # Avoid divide-by-zero when normalizing to initial model smoothness
 USE_MOMENT_CONSTRAINT = True
-MOMENT_TARGET = 5e18           # in N·m (scalar seismic moment)
-RIGIDITY_PA = 3.0e10           # shear modulus (Pa)
-SUBFAULT_LENGTH_KM = 2      # if provided, used to compute subfault area for moment constraint
-SUBFAULT_WIDTH_KM = 2
+MOMENT_TARGET = None           # in N·m: target of the moment term; None = no moment term
+RIGIDITY_PA = 4.0e10           # fallback only; mu_area.npy (per patch) is used when present
+SUBFAULT_LENGTH_KM = _LAYOUT.get('SUBFAULT_LENGTH_KM')   # patch size from the kernel manifest or the run configuration;
+SUBFAULT_WIDTH_KM = _LAYOUT.get('SUBFAULT_WIDTH_KM')     # needed for the moment term
 LAMBDA_MOMENT = 1e-1
 
 # -----------------
@@ -114,7 +200,7 @@ LAMBDA_MOMENT = 1e-1
 # Constrains final slip and moment independently of rupture timing: only slip and rake
 # change the static prediction, T1/T2/rupture velocity do not.
 USE_STATIC_GNSS = False
-STATIC_GNSS_WEIGHT = 10.0          # Static term of the zero-slip model (waveform term at zero slip is ~11 for the Hualien data)
+STATIC_GNSS_WEIGHT = 10.0          # weight of the static term; the term equals this value for a model without slip
 STATIC_GNSS_USE_VERTICAL = True    # Set False to drop vertical offsets (usually 2-3x noisier)
 STATIC_GNSS_MIN_SIGMA = 1e-3       # Floor on 1-sigma offset uncertainties (m)
 
@@ -169,7 +255,7 @@ AMP_MISFIT_CLIP = 0.1          # RMS ratio clipped to [CLIP, 1/CLIP] (finite pen
 PATCH_SMEAR_KM = 0.0           # > 0 convolves every patch's slip-rate function with a centroid-preserving boxcar of
                                # duration PATCH_SMEAR_KM*1000 / v_rup (within-patch rupture propagation). The point-patch kernels
                                # otherwise radiate the whole patch at one instant; a fine (sub-patch) realisation of the model then loses
-                               # low-frequency amplitude (~25 % at 0.15-0.25 Hz for 7 km patches, Hualien 2024 check). 0 = off.
+                               # low-frequency amplitude (about 25 % at 0.15-0.25 Hz for 7 km patches in one test). 0 = off.
 
 # SA schedule
 ACCEPTANCE_MODE = 'heatbath'  # 'metropolis' | 'heatbath'
@@ -202,7 +288,7 @@ SHOW_ACCEPTANCE_BREAKDOWN = True  # Print uphill vs downhill acceptance per temp
 
 # Checkpointing (saves model every N temperature steps)
 CHECKPOINT_EVERY_SWEEPS = 50
-CHECKPOINT_BASENAME = "final_model_sa_1hz"
+CHECKPOINT_BASENAME = "final_model_sa"
 
 # Temperature auto-calibration (no CLI needed)
 CALIBRATE_T0 = True            # If True, estimate T0 to hit target uphill acceptance
@@ -238,6 +324,108 @@ _stf_freq_cache_order_gpu = []
 # -------------
 # Helpers
 # -------------
+
+NEIGHBOURS_FILE = 'neighbours.json'   # smoothing graph of a fault with several planes; absent -> rectangular GRID_NX x GRID_NY
+RAKE_PER_PATCH = False        # True: rake bounds per patch from the plane's rake prior (fault_model.txt column 8) +- RAKE_HALF_WIDTH_DEG
+RAKE_HALF_WIDTH_DEG = 45.0
+RAKE_BOUNDS_BY_PLANE = {}     # {plane_id (str): [lo, hi]} overrides of the per-plane rake bounds
+PLANES_FIXED_ZERO = []        # plane ids (fault_model.txt column 12) whose patches keep slip = 0
+INITIAL_MODEL = 'random'      # 'random' (uniform within bounds) | 'zero' (slip 0, rake/rise/v_rup from INITIAL_*) | 'file'
+INITIAL_RISE_S = 2.0          # 'zero' start: T1 = T2 = INITIAL_RISE_S / 2
+INITIAL_VRUP_MPS = 2500.0     # 'zero' start: uniform rupture velocity
+INITIAL_MODEL_FILE = None     # 'file' start: inversion output model (lat lon depth slip_cm rake strike dip t_rup t1 t2, patch order)
+FROZEN_PARAMS = []            # subset of 'slip', 'rake', 't1', 't2', 'vrup' that proposals never touch (two-stage inversions)
+RISE_TIME_MODE = 'free'       # 'free' (T1, T2 inverted) | 'slip_scaled' (T1 = T2 = 0.5 * clip(RISE_SCALE_S * sqrt(slip), RISE_MIN_S, RISE_MAX_S); add 't1','t2' to FROZEN_PARAMS)
+RISE_SCALE_S = 2.0            # slip_scaled: rise time [s] for 1 m of slip (Graves-Pitarka style tau ~ sqrt(slip))
+RISE_MIN_S = 0.5
+RISE_MAX_S = 4.0
+
+def _rise_pair(slip, t1, t2):
+    if RISE_TIME_MODE != 'slip_scaled':
+        return t1, t2
+    T = min(max(RISE_SCALE_S * max(float(slip), 0.0) ** 0.5, RISE_MIN_S), RISE_MAX_S)
+    return 0.5 * T, 0.5 * T
+SMOOTH_BASELINE_MODE = 'initial'  # 'initial' (normalise roughness by the start model's) | 'fixed' (SLIP/RUP_SMOOTH_REF; needed for a zero start)
+SLIP_SMOOTH_REF = 0.25        # m^2: mean squared neighbour slip difference giving a unit slip term ('fixed')
+RUP_SMOOTH_REF = 250.0 ** 2   # (m/s)^2: same for rupture velocity
+
+
+def _apply_run_config():
+    """Apply the settings of RUN_CONFIG_FILE. The data layout and the patch size were applied by _read_layout."""
+    if not _RUN_CONFIG:
+        return
+    for k, v in _RUN_CONFIG.items():
+        if k in _LAYOUT_KEYS or k in ('SUBFAULT_LENGTH_KM', 'SUBFAULT_WIDTH_KM', 'STATION_ORDER_FILE'):
+            continue
+        if k in ('N_PAD', 'FS', 'NYQUIST', 'N_POINTS_USED', 'RUN_CONFIG_FILE'):
+            raise SystemExit(f'{RUN_CONFIG_FILE}: {k} cannot be set (derived from the data layout)')
+        if k not in globals() or not k.isupper():
+            raise SystemExit(f'{RUN_CONFIG_FILE}: unknown setting {k}')
+        globals()[k] = tuple(v) if isinstance(globals()[k], tuple) else v
+    print(f'{RUN_CONFIG_FILE} applied: ' + ', '.join(f'{k}={v}' for k, v in _RUN_CONFIG.items()))
+    if REGULARIZE and USE_MOMENT_CONSTRAINT and MOMENT_TARGET and (SUBFAULT_LENGTH_KM is None or SUBFAULT_WIDTH_KM is None):
+        raise SystemExit('MOMENT_TARGET is set but the patch size is unknown: give SUBFAULT_LENGTH_KM and SUBFAULT_WIDTH_KM '
+                         f'in {RUN_CONFIG_FILE} (or dx_km and dy_km of the plane in {STATION_ORDER_FILE})')
+
+
+_apply_run_config()
+_PATCH_PLANE = [0] * N_SUBFAULTS
+_PATCH_STRIKE = None
+_PATCH_DIP = None
+_PATCH_RAKE_PRIOR = [0.0] * N_SUBFAULTS
+_GRAPH = None
+
+
+def _load_patch_table():
+    """fault_model.txt columns: index lon lat depth ix iy slip rake t_rup t1 t2 plane_id strike dip (multi-plane layout)."""
+    global _PATCH_PLANE, _PATCH_STRIKE, _PATCH_DIP, _PATCH_RAKE_PRIOR, _GRAPH
+    if os.path.exists(FAULT_GEOMETRY_FILE):
+        fm = np.loadtxt(FAULT_GEOMETRY_FILE, skiprows=14)
+        if fm.shape[0] != N_SUBFAULTS:
+            raise SystemExit(f'{FAULT_GEOMETRY_FILE}: {fm.shape[0]} patches, expected {N_SUBFAULTS}')
+        if fm.shape[1] >= 14:
+            _PATCH_PLANE = [int(v) for v in fm[:, 11]]
+            _PATCH_STRIKE = fm[:, 12].astype(float)
+            _PATCH_DIP = fm[:, 13].astype(float)
+        _PATCH_RAKE_PRIOR = [float(v) for v in fm[:, 7]]
+    if NEIGHBOURS_FILE and os.path.exists(NEIGHBOURS_FILE):
+        import json
+        with open(NEIGHBOURS_FILE) as fh:
+            g = json.load(fh)
+        if int(g['n_patches']) != N_SUBFAULTS:
+            raise SystemExit(f'{NEIGHBOURS_FILE}: {g["n_patches"]} patches, expected {N_SUBFAULTS}')
+        pairs = np.asarray(g['pairs'], dtype=int).reshape(-1, 2)
+        trip = np.asarray(g['triplets'], dtype=int).reshape(-1, 3)
+        _GRAPH = {'i': pairs[:, 0], 'j': pairs[:, 1], 'missing': np.asarray(g['missing'], dtype=float),
+                  'ta': trip[:, 0], 'tb': trip[:, 1], 'tc': trip[:, 2]}
+
+
+_load_patch_table()
+
+
+def _wrap_near(val, lo, hi):
+    """Shift an angle by multiples of 360 so it lies nearest to the middle of [lo, hi]."""
+    mid = 0.5 * (lo + hi)
+    return val - 360.0 * round((val - mid) / 360.0)
+
+
+def _wrap180(val):
+    return ((float(val) + 180.0) % 360.0) - 180.0 if abs(float(val)) > 180.0 else float(val)
+
+
+def _rake_bounds(k):
+    if not RAKE_PER_PATCH:
+        return RAKE_BOUNDS
+    ov = RAKE_BOUNDS_BY_PLANE.get(str(_PATCH_PLANE[k]))
+    if ov is not None:
+        return (float(ov[0]), float(ov[1]))
+    return (_PATCH_RAKE_PRIOR[k] - RAKE_HALF_WIDTH_DEG, _PATCH_RAKE_PRIOR[k] + RAKE_HALF_WIDTH_DEG)
+
+
+_ALLOWED_WHICH = [i for i, nm in enumerate(('slip', 'rake', 't1', 't2', 'vrup')) if nm not in FROZEN_PARAMS]
+if not _ALLOWED_WHICH:
+    raise SystemExit('FROZEN_PARAMS freezes every parameter type')
+
 
 def create_sinusoidal_stf(S, T1, T2, dt, npts):
     stf = np.zeros(npts, dtype=np.float64)
@@ -381,8 +569,10 @@ def subfault_forward_contrib_from_fft_gpu(params_k, Gss_f_k, Gds_f_k, cp):
 def build_bounds(subfault_distances):
     """Return all_bounds list matching parameter vector layout: [4*N_SUBFAULTS + N_SUBFAULTS]."""
     all_bounds = []
-    for _ in range(N_SUBFAULTS):
-        all_bounds.extend([SLIP_BOUNDS, RAKE_BOUNDS, T1_BOUNDS, T2_BOUNDS])
+    fixed0 = set(FIXED_ZERO_SUBFAULTS_1BASED)
+    for k in range(N_SUBFAULTS):
+        sb = (0.0, 0.0) if ((k + 1) in fixed0 or _PATCH_PLANE[k] in PLANES_FIXED_ZERO) else SLIP_BOUNDS
+        all_bounds.extend([sb, _rake_bounds(k), T1_BOUNDS, T2_BOUNDS])
     vmin = V_RUP_MIN * 1000.0
     vmax = V_RUP_MAX * 1000.0
     for _ in range(N_SUBFAULTS):
@@ -445,11 +635,36 @@ class SAResult:
 def compute_initial_model(rng, bounds):
     lo = np.array([b[0] for b in bounds], dtype=np.float64)
     hi = np.array([b[1] for b in bounds], dtype=np.float64)
+    rake_mid = 0.5 * (RAKE_BOUNDS[0] + RAKE_BOUNDS[1])
+    if INITIAL_MODEL == 'file':
+        m = np.loadtxt(INITIAL_MODEL_FILE, comments='#')
+        if m.shape[0] != N_SUBFAULTS:
+            raise SystemExit(f'{INITIAL_MODEL_FILE}: {m.shape[0]} patches, expected {N_SUBFAULTS}')
+        dist = np.loadtxt(SUBFAULT_DISTANCES_FILE, skiprows=2).reshape(-1)
+        x0 = np.zeros(len(bounds), dtype=np.float64)
+        for sf in range(N_SUBFAULTS):
+            x0[4*sf + 0] = clamp(m[sf, 3] / 100.0, *bounds[4*sf])
+            x0[4*sf + 1] = clamp(_wrap_near(m[sf, 4], *bounds[4*sf + 1]), *bounds[4*sf + 1])
+            x0[4*sf + 2] = clamp(m[sf, 8], *T1_BOUNDS)
+            x0[4*sf + 3] = clamp(m[sf, 9], *T2_BOUNDS)
+            v = dist[sf] / m[sf, 7] if (m[sf, 7] > 1e-6 and dist[sf] > 0) else INITIAL_VRUP_MPS
+            x0[4*N_SUBFAULTS + sf] = clamp(v, V_RUP_MIN * 1000.0, V_RUP_MAX * 1000.0)
+        print(f'initial model from {INITIAL_MODEL_FILE}: slip max {x0[0:4*N_SUBFAULTS:4].max():.2f} m, frozen {FROZEN_PARAMS}')
+        return x0
+    if INITIAL_MODEL == 'zero':
+        x0 = np.zeros(len(bounds), dtype=np.float64)
+        for sf in range(N_SUBFAULTS):
+            x0[4*sf + 0] = 0.0
+            x0[4*sf + 1] = 0.5 * (bounds[4*sf + 1][0] + bounds[4*sf + 1][1])
+            x0[4*sf + 2] = clamp(0.5 * INITIAL_RISE_S, *T1_BOUNDS)
+            x0[4*sf + 3] = clamp(0.5 * INITIAL_RISE_S, *T2_BOUNDS)
+            x0[4*N_SUBFAULTS + sf] = clamp(INITIAL_VRUP_MPS, V_RUP_MIN * 1000.0, V_RUP_MAX * 1000.0)
+        return x0
     x0 = rng.uniform(lo, hi)
-    # Make a reasonable rake initialization around 0 deg
+    # Make a reasonable rake initialization around the middle of the rake bounds
     for sf in range(N_SUBFAULTS):
-        x0[4*sf + 1] = rng.normal(0.0, 20.0)
-        x0[4*sf + 1] = clamp(x0[4*sf + 1], RAKE_BOUNDS[0], RAKE_BOUNDS[1])
+        x0[4*sf + 1] = rng.normal(0.5 * (bounds[4*sf + 1][0] + bounds[4*sf + 1][1]), 20.0)
+        x0[4*sf + 1] = clamp(x0[4*sf + 1], *bounds[4*sf + 1])
     return x0
 
 
@@ -459,6 +674,9 @@ def _init_smoothness_baseline(x0):
     to the starting model, per Ji Chen et al. (2002) practice.
     """
     global _slip_smooth0, _rup_smooth0
+    if SMOOTH_BASELINE_MODE == 'fixed':
+        _slip_smooth0, _rup_smooth0 = float(SLIP_SMOOTH_REF), float(RUP_SMOOTH_REF)
+        return
     slips0 = x0[0:4 * N_SUBFAULTS:4]
     rups0 = x0[4 * N_SUBFAULTS:4 * N_SUBFAULTS + N_SUBFAULTS]
     s_sum0, s_num0 = _smoothness_penalty(slips0, _reg_grid_shape, penalize_type='slip')
@@ -478,8 +696,7 @@ def compute_per_subfault_contribs(x, G_matrix, Gss_f_list=None, Gds_f_list=None,
         params_k = (
             x[4*k + 0],  # slip
             x[4*k + 1],  # rake
-            x[4*k + 2],  # T1
-            x[4*k + 3],  # T2
+            *_rise_pair(x[4*k + 0], x[4*k + 2], x[4*k + 3]),  # T1, T2 (RISE_TIME_MODE)
             t_k,  # rupture time derived from velocity
             v_k,  # rupture velocity (within-patch smear, PATCH_SMEAR_KM)
         )
@@ -526,19 +743,26 @@ def precompute_g_ffts_gpu(G_matrix_gpu, cp):
     return Gss_f_list, Gds_f_list
 
 
+def _design_filter():
+    """Butterworth second-order sections: band-pass HIGHPASS..LOWPASS when HIGHPASS_CUTOFF_HZ is set,
+    else low-pass. SOS (not b, a) because a 0.05 Hz corner at 66.7 sps is numerically unstable in
+    transfer-function form. Apply with sosfiltfilt (zero phase)."""
+    nyq = 0.5 / DT
+    if HIGHPASS_CUTOFF_HZ:
+        return butter(FILTER_ORDER, [HIGHPASS_CUTOFF_HZ / nyq, LOWPASS_CUTOFF_HZ / nyq], btype='bandpass', output='sos')
+    return butter(FILTER_ORDER, LOWPASS_CUTOFF_HZ / nyq, btype='lowpass', output='sos')
+
+
 def apply_filter_if_needed(arr_flat):
     if not USE_FILTER:
         return arr_flat.copy()
-    fs = 1.0 / DT
-    nyq = 0.5 * fs
-    Wn = LOWPASS_CUTOFF_HZ / nyq
-    b, a = butter(FILTER_ORDER, Wn, btype='lowpass')
+    sos = _design_filter()
     n_traces = N_STATIONS * N_COMPONENTS
     out = np.zeros_like(arr_flat)
     for i in range(n_traces):
         s = i * N_POINTS
         e = (i + 1) * N_POINTS
-        out[s:e] = filtfilt(b, a, arr_flat[s:e])
+        out[s:e] = sosfiltfilt(sos, arr_flat[s:e])
     return out
 
 
@@ -547,18 +771,13 @@ def prefilter_green_functions(G_matrix):
     G_matrix shape: (n_traces*N_POINTS, 2*N_SUBFAULTS)
     Returns filtered copy of G_matrix.
     """
-    print(f"Pre-filtering Green's functions at {LOWPASS_CUTOFF_HZ} Hz...")
-    fs = 1.0 / DT
-    nyq = 0.5 * fs
-    Wn = LOWPASS_CUTOFF_HZ / nyq
-    b, a = butter(FILTER_ORDER, Wn, btype='lowpass')
+    print(f"Pre-filtering Green's functions ({HIGHPASS_CUTOFF_HZ or 0}-{LOWPASS_CUTOFF_HZ} Hz, order {FILTER_ORDER}, zero-phase)...")
+    sos = _design_filter()
     n_traces = N_STATIONS * N_COMPONENTS
-    G_filt = np.zeros_like(G_matrix)
+    G_filt = np.empty_like(G_matrix)
     def _filter_column(col_idx):
-        for i in range(n_traces):
-            s = i * N_POINTS
-            e = (i + 1) * N_POINTS
-            G_filt[s:e, col_idx] = filtfilt(b, a, G_matrix[s:e, col_idx])
+        col = np.ascontiguousarray(G_matrix[:, col_idx]).reshape(n_traces, N_POINTS)
+        G_filt[:, col_idx] = sosfiltfilt(sos, col, axis=1).reshape(-1)
     if PREFILTER_THREADS > 1:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(int(PREFILTER_THREADS)) as pool:
@@ -1493,7 +1712,7 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
     # The caller's f_curr may come from the GPU reduction, which differs from the CPU value
     # by round-off (~1e-13); with that offset every no-op proposal registers a spurious
     # positive dE of one ULP and the median collapses to ~1e-14 (observed 2026-11-06,
-    # Hualien run08: T0 = 5e-14 < T_MIN, so the annealing loop never ran).
+    # seen in one run: T0 = 5e-14 < T_MIN, so the annealing loop never ran).
     # Fast path: the waveform part of dE is a difference of two fast_eval values, so the base holds no waveform term.
     f_base_wave = (compute_waveform_misfit(d_obs_f, apply_filter_if_needed(d_syn_curr), trace_rms)
                    if fast_eval is None else 0.0)
@@ -1507,15 +1726,15 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
 
     for _ in range(int(max(1, warmup_moves))):
         sf = rng.integers(0, N_SUBFAULTS)
-        _whichs = [0, 1, 2, 3, 4] if MOVE_ALL_PARAMS else [rng.integers(0, 5)]
+        _whichs = list(_ALLOWED_WHICH) if MOVE_ALL_PARAMS else [_ALLOWED_WHICH[rng.integers(0, len(_ALLOWED_WHICH))]]
         base = 4 * sf
         dist = float(subfault_distances[sf])
         params_k = [x[base+0], x[base+1], x[base+2], x[base+3], x[4*N_SUBFAULTS + sf]]  # rupture velocity stored
         for which in _whichs:
             if which == 0:
-                params_k[0] = propose_param(rng, params_k[0], SLIP_BOUNDS, step_slip)
+                params_k[0] = propose_param(rng, params_k[0], bounds[base], step_slip)  # per-patch bounds: (0, 0) on fixed-zero planes/subfaults
             elif which == 1:
-                params_k[1] = propose_param(rng, params_k[1], RAKE_BOUNDS, step_rake, wrap=True)
+                params_k[1] = propose_param(rng, params_k[1], _rake_bounds(sf), step_rake, wrap=(_rake_bounds(sf)[1] - _rake_bounds(sf)[0] >= 360.0))
             elif which == 2:
                 params_k[2] = propose_param(rng, params_k[2], T1_BOUNDS, step_t1)
             elif which == 3:
@@ -1533,13 +1752,13 @@ def calibrate_initial_temperature(x, bounds, G_matrix, contribs, d_syn, f_curr,
         # Convert stored velocity to rupture time for forward model
         t_eval = dist / max(params_k[4], 1e-6)
         params_eval = (
-            params_k[0], params_k[1], params_k[2], params_k[3], t_eval, params_k[4]
+            params_k[0], params_k[1], *_rise_pair(params_k[0], params_k[2], params_k[3]), t_eval, params_k[4]
         )
         if fast_eval is not None:
             if sf not in wave_base_fast:
                 params_c = [x[base+0], x[base+1], x[base+2], x[base+3], x[4*N_SUBFAULTS + sf]]
                 params_eval_c = (
-                    params_c[0], params_c[1], params_c[2], params_c[3], dist / max(params_c[4], 1e-6), params_c[4]
+                    params_c[0], params_c[1], *_rise_pair(params_c[0], params_c[2], params_c[3]), dist / max(params_c[4], 1e-6), params_c[4]
                 )
                 wave_base_fast[sf] = fast_eval(sf, params_eval_c)
             f_prop_wave = fast_eval(sf, params_eval) - wave_base_fast[sf]
@@ -2994,10 +3213,10 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
             dist_k = float(subfault_distances[k])
             t_k = dist_k / v_k
             params_k = (
-                x[4*k + 0], x[4*k + 1], x[4*k + 2], x[4*k + 3], t_k, x[4*N_SUBFAULTS + k]
+                x[4*k + 0], x[4*k + 1], *_rise_pair(x[4*k + 0], x[4*k + 2], x[4*k + 3]), t_k, x[4*N_SUBFAULTS + k]
             )
             ck = (_fast.contrib(k, params_k) if Gss_f_list_gpu is None else
-                  subfault_forward_contrib_from_fft_gpu(params_k, Gss_f_list_gpu[k], Gds_f_list_gpu[k], cp))
+                                  subfault_forward_contrib_from_fft_gpu(params_k, Gss_f_list_gpu[k], Gds_f_list_gpu[k], cp))
             contribs_gpu.append(ck)
         d_syn_gpu = cp.sum(cp.stack(contribs_gpu, axis=0), axis=0, dtype=cp.float64)
         d_syn_f = d_syn_gpu
@@ -3221,7 +3440,7 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
     if FAST_CPU_NATIVE:
         if _batch is not None:
             x = np.ascontiguousarray(x, dtype=np.float64)
-            _native = _FastNative.create(_batch, x, rng, lambda k: SLIP_BOUNDS, lambda k: RAKE_BOUNDS, subfault_distances, static_gnss)
+            _native = _FastNative.create(_batch, x, rng, lambda k: bounds[4 * k], _rake_bounds, subfault_distances, static_gnss)
             if _native is None and int(FAST_GPU_BATCH) <= 1:
                 _batch = None
         else:
@@ -3267,16 +3486,16 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
             for _j in range(_kb):
                 # Pick random subfault and parameter index (0..4)
                 sf = rng.integers(0, N_SUBFAULTS)
-                _whichs = [0, 1, 2, 3, 4] if MOVE_ALL_PARAMS else [rng.integers(0, 5)]
+                _whichs = list(_ALLOWED_WHICH) if MOVE_ALL_PARAMS else [_ALLOWED_WHICH[rng.integers(0, len(_ALLOWED_WHICH))]]
                 base = 4 * sf
                 # Current params for this subfault (rupture velocity stored)
                 params_k = [x[base+0], x[base+1], x[base+2], x[base+3], x[4*N_SUBFAULTS + sf]]
                 # Propose
                 for which in _whichs:
                     if which == 0:
-                        params_k[0] = propose_param(rng, params_k[0], SLIP_BOUNDS, step_slip)
+                        params_k[0] = propose_param(rng, params_k[0], bounds[base], step_slip)  # per-patch bounds: (0, 0) on fixed-zero planes/subfaults
                     elif which == 1:
-                        params_k[1] = propose_param(rng, params_k[1], RAKE_BOUNDS, step_rake, wrap=True)
+                        params_k[1] = propose_param(rng, params_k[1], _rake_bounds(sf), step_rake, wrap=(_rake_bounds(sf)[1] - _rake_bounds(sf)[0] >= 360.0))
                     elif which == 2:
                         params_k[2] = propose_param(rng, params_k[2], T1_BOUNDS, step_t1)
                     elif which == 3:
@@ -3294,7 +3513,7 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                 dist = float(subfault_distances[sf])
                 t_eval = dist / max(params_k[4], 1e-6)
                 params_eval = (
-                    params_k[0], params_k[1], params_k[2], params_k[3], t_eval, params_k[4]
+                    params_k[0], params_k[1], *_rise_pair(params_k[0], params_k[2], params_k[3]), t_eval, params_k[4]
                 )
 
                 _u = rng.random()            # this proposal's acceptance draw, in the chain's order
@@ -3415,16 +3634,16 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
             total_moves += 1
             # Pick random subfault and parameter index (0..4)
             sf = rng.integers(0, N_SUBFAULTS)
-            _whichs = [0, 1, 2, 3, 4] if MOVE_ALL_PARAMS else [rng.integers(0, 5)]
+            _whichs = list(_ALLOWED_WHICH) if MOVE_ALL_PARAMS else [_ALLOWED_WHICH[rng.integers(0, len(_ALLOWED_WHICH))]]
             base = 4 * sf
             # Current params for this subfault (rupture velocity stored)
             params_k = [x[base+0], x[base+1], x[base+2], x[base+3], x[4*N_SUBFAULTS + sf]]
             # Propose
             for which in _whichs:
                 if which == 0:
-                    params_k[0] = propose_param(rng, params_k[0], SLIP_BOUNDS, step_slip)
+                    params_k[0] = propose_param(rng, params_k[0], bounds[base], step_slip)  # per-patch bounds: (0, 0) on fixed-zero planes/subfaults
                 elif which == 1:
-                    params_k[1] = propose_param(rng, params_k[1], RAKE_BOUNDS, step_rake, wrap=True)
+                    params_k[1] = propose_param(rng, params_k[1], _rake_bounds(sf), step_rake, wrap=(_rake_bounds(sf)[1] - _rake_bounds(sf)[0] >= 360.0))
                 elif which == 2:
                     params_k[2] = propose_param(rng, params_k[2], T1_BOUNDS, step_t1)
                 elif which == 3:
@@ -3442,7 +3661,7 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
             dist = float(subfault_distances[sf])
             t_eval = dist / max(params_k[4], 1e-6)
             params_eval = (
-                params_k[0], params_k[1], params_k[2], params_k[3], t_eval, params_k[4]
+                params_k[0], params_k[1], *_rise_pair(params_k[0], params_k[2], params_k[3]), t_eval, params_k[4]
             )
 
             # Compute delta contribution for this subfault
@@ -3787,7 +4006,7 @@ def run_sa(G_matrix, d_obs, subfault_distances, fault_geom=None, strike=0.0, dip
                             # Convert stored rupture velocity to rupture time, as everywhere else
                             t_k = float(subfault_distances[k]) / max(x[4*N_SUBFAULTS + k], 1e-6)
                             params_k = (
-                                x[4*k + 0], x[4*k + 1], x[4*k + 2], x[4*k + 3], t_k, x[4*N_SUBFAULTS + k]
+                                x[4*k + 0], x[4*k + 1], *_rise_pair(x[4*k + 0], x[4*k + 2], x[4*k + 3]), t_k, x[4*N_SUBFAULTS + k]
                             )
                             ck = (_fast.contrib(k, params_k) if Gss_f_list_gpu is None else
                                   subfault_forward_contrib_from_fft_gpu(params_k, Gss_f_list_gpu[k], Gds_f_list_gpu[k], cp))
@@ -3912,8 +4131,8 @@ def save_model_to_file(params_flat, fault_geom, strike, dip, output_filename, su
         rupture_velocities = params_flat[N_SUBFAULTS * 4:]
         slips_m = slip_params[:, 0]
         rakes = slip_params[:, 1]
-        t1s = slip_params[:, 2]
-        t2s = slip_params[:, 3]
+        t1s = np.array([_rise_pair(sl, a, b)[0] for sl, a, b in zip(slip_params[:, 0], slip_params[:, 2], slip_params[:, 3])])
+        t2s = np.array([_rise_pair(sl, a, b)[1] for sl, a, b in zip(slip_params[:, 0], slip_params[:, 2], slip_params[:, 3])])
         slips_cm = slips_m * 100.0
         with open(output_filename, 'w') as f:
             f.write("# Inverted Finite-Fault Model (SA Heat-bath)\n")
@@ -3930,8 +4149,8 @@ def save_model_to_file(params_flat, fault_geom, strike, dip, output_filename, su
                 rup_time = dist_k / max(rupture_velocities[k], 1e-6)
                 f.write(
                     f"{lat:10.5f} {lon:13.5f} {depth:15.5f} "
-                    f"{slips_cm[k]:10.5f} {rakes[k]:13.5f} "
-                    f"{strike:13.5f} {dip:13.5f} "
+                    f"{slips_cm[k]:10.5f} {_wrap180(rakes[k]):13.5f} "
+                    f"{(_PATCH_STRIKE[k] if _PATCH_STRIKE is not None else strike):13.5f} {(_PATCH_DIP[k] if _PATCH_DIP is not None else dip):13.5f} "
                     f"{rup_time:13.5f} {t1s[k]:13.5f} {t2s[k]:13.5f}\n"
                 )
         print(f"Saved {output_filename}")
@@ -3974,6 +4193,25 @@ def _infer_grid_shape_from_geom(fault_geom):
         return None
 
 
+def _smoothness_penalty_graph(vec, penalize_type='slip'):
+    """Neighbour-graph version (multi-plane): first-order differences over the pairs of NEIGHBOURS_FILE; slip adds
+    the missing grid neighbours as zero-slip neighbours (same boundary condition as the padded grid); rupture velocity
+    adds the second-order differences along the grid lines when SECOND_ORDER_RUPTURE_SMOOTHING. Returns (sum_sq, num)."""
+    v = np.asarray(vec, dtype=float)
+    g = _GRAPH
+    d = v[g['i']] - v[g['j']]
+    sum_sq = float(np.dot(d, d))
+    num = int(d.size)
+    if penalize_type == 'slip':
+        sum_sq += float(np.sum(g['missing'] * v * v))
+        num += int(g['missing'].sum())
+    elif 'SECOND_ORDER_RUPTURE_SMOOTHING' in globals() and SECOND_ORDER_RUPTURE_SMOOTHING and g['ta'].size:
+        dd = v[g['ta']] - 2.0 * v[g['tb']] + v[g['tc']]
+        sum_sq += float(np.dot(dd, dd))
+        num += int(dd.size)
+    return sum_sq, num
+
+
 def _smoothness_penalty(vec, grid_shape, penalize_type='slip'):
     """Compute smoothness penalty with appropriate boundary conditions.
 
@@ -3992,6 +4230,8 @@ def _smoothness_penalty(vec, grid_shape, penalize_type='slip'):
 
     Returns (sum_sq, num_diffs).
     """
+    if _GRAPH is not None:
+        return _smoothness_penalty_graph(vec, penalize_type)
     v = np.asarray(vec, dtype=float)
     if grid_shape is None:
         # 1D chain: differences between consecutive elements
@@ -4068,6 +4308,8 @@ def _compute_moment_from_slip(slips_m):
         return None, None
     try:
         area_m2 = float(SUBFAULT_LENGTH_KM) * 1e3 * float(SUBFAULT_WIDTH_KM) * 1e3
+        if _MU_AREA is not None:
+            return float(np.dot(_MU_AREA, np.asarray(slips_m, dtype=np.float64))), area_m2
         M0 = float(RIGIDITY_PA) * area_m2 * float(np.sum(slips_m))
         return M0, area_m2
     except Exception:
@@ -4243,6 +4485,53 @@ def save_static_gnss_fit(x, sg, output_filename):
 # Main
 # -------------
 
+_MU_AREA = None
+
+
+def _apply_station_selection(G, d, rank=0):
+    """Drop the stations listed in EXCLUDED_STATIONS_FILE from G (rows) and d_obs; shrink N_STATIONS."""
+    global N_STATIONS
+    if not (os.path.exists(EXCLUDED_STATIONS_FILE) and os.path.exists(STATION_ORDER_FILE)):
+        return G, d
+    import json
+    with open(STATION_ORDER_FILE) as fh:
+        order = json.load(fh)['station_order']
+    with open(EXCLUDED_STATIONS_FILE) as fh:
+        excl = {ln.strip() for ln in fh if ln.strip()}
+    if len(order) != N_STATIONS:
+        raise SystemExit(f'{STATION_ORDER_FILE}: {len(order)} stations but N_STATIONS = {N_STATIONS}')
+    if G.shape[0] != N_STATIONS * N_COMPONENTS * N_POINTS or d.shape[0] != G.shape[0]:
+        raise SystemExit(f'G rows {G.shape[0]} / d_obs {d.shape[0]} do not match {N_STATIONS}x{N_COMPONENTS}x{N_POINTS}')
+    keep = [i for i, name in enumerate(order) if name not in excl]
+    unknown = sorted(excl - set(order))
+    if unknown and rank == 0:
+        print(f'WARNING: excluded stations not in {STATION_ORDER_FILE}: {unknown}')
+    if len(keep) == len(order):
+        return G, d
+    rows = np.concatenate([np.arange(i * N_COMPONENTS * N_POINTS, (i + 1) * N_COMPONENTS * N_POINTS) for i in keep])
+    G = np.ascontiguousarray(G[rows])
+    d = np.ascontiguousarray(d[rows])
+    N_STATIONS = len(keep)
+    if rank == 0:
+        print(f'Station selection: {len(keep)} of {len(order)} stations kept; excluded '
+              f'{sorted(excl & set(order))}')
+        print(f'  kept: {[order[i] for i in keep]}')
+    return G, d
+
+
+def _load_mu_area(rank=0):
+    global _MU_AREA
+    if os.path.exists(MU_AREA_FILE):
+        mu_area = np.load(MU_AREA_FILE).astype(np.float64).reshape(-1)
+        if mu_area.size != N_SUBFAULTS:
+            raise SystemExit(f'{MU_AREA_FILE}: {mu_area.size} values, expected {N_SUBFAULTS}')
+        _MU_AREA = mu_area
+        if rank == 0 and SUBFAULT_LENGTH_KM and SUBFAULT_WIDTH_KM:
+            print(f'Moment constraint uses per-patch mu*area from {MU_AREA_FILE} '
+                  f'(mu {mu_area.min() / (SUBFAULT_LENGTH_KM * SUBFAULT_WIDTH_KM * 1e6):.3g}-'
+                  f'{mu_area.max() / (SUBFAULT_LENGTH_KM * SUBFAULT_WIDTH_KM * 1e6):.3g} Pa)')
+
+
 def main():
     # Get MPI rank for conditional output
     rank = 0
@@ -4272,6 +4561,17 @@ def main():
     subfault_distances = np.loadtxt(SUBFAULT_DISTANCES_FILE, skiprows=2)
     if subfault_distances.ndim > 1:
         subfault_distances = subfault_distances.flatten()
+    if subfault_distances.size != N_SUBFAULTS:
+        raise SystemExit(f'{SUBFAULT_DISTANCES_FILE}: {subfault_distances.size} distances, expected {N_SUBFAULTS}')
+    G_matrix, d_obs = _apply_station_selection(G_matrix, d_obs, rank)
+    _load_mu_area(rank)
+    if rank == 0:
+        planes = sorted(set(_PATCH_PLANE))
+        print('Fault planes: ' + ', '.join(f'{p}: {sum(1 for q in _PATCH_PLANE if q == p)} patches, rake bounds '
+              f'{_rake_bounds(_PATCH_PLANE.index(p))}' + (' (slip fixed 0)' if p in PLANES_FIXED_ZERO else '') for p in planes)
+              + (f'; smoothing graph {len(_GRAPH["i"])} pairs, {int(_GRAPH["missing"].sum())} zero-padding terms, {len(_GRAPH["ta"])} triplets'
+                 if _GRAPH is not None else '; rectangular-grid smoothing')
+              + f'; distances {SUBFAULT_DISTANCES_FILE}')
     static_gnss = None
     if USE_STATIC_GNSS:
         if rank == 0:
@@ -4286,16 +4586,13 @@ def main():
     if USE_FILTER:
         G_matrix = prefilter_green_functions(G_matrix)
         # Also filter observed data once
-        fs = 1.0 / DT
-        nyq = 0.5 * fs
-        Wn = LOWPASS_CUTOFF_HZ / nyq
-        b, a = butter(FILTER_ORDER, Wn, btype='lowpass')
+        sos = _design_filter()
         n_traces = N_STATIONS * N_COMPONENTS
         d_obs_filt = np.zeros_like(d_obs)
         for i in range(n_traces):
             s = i * N_POINTS
             e = (i + 1) * N_POINTS
-            d_obs_filt[s:e] = filtfilt(b, a, d_obs[s:e])
+            d_obs_filt[s:e] = sosfiltfilt(sos, d_obs[s:e])
         d_obs = d_obs_filt
         if rank == 0:
             print("Green's functions and observed data pre-filtered.")

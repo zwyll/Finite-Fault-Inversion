@@ -1,5 +1,5 @@
 {
- "_comment": "run 16: run 15 case d (3-band amplitude term W=2, slip-scaled rise) + within-patch rupture propagation PATCH_SMEAR_KM=7 (centroid-preserving boxcar of 7 km / v_rup on every patch STF)",
+ "_comment": "Reference inversion of the 2024 Hualien Mw 7.4 earthquake (run 16, model d_smear7): 0.05-0.25 Hz, zero start, amplitude term in three bands (weight 2), rise time tied to slip, rupture filter of 7 km within a patch, static GNSS offsets (weight 150); moment target = total of the USGS finite-fault solution us7000m9g4",
  "INITIAL_MODEL": "zero",
  "INITIAL_RISE_S": 2.0,
  "INITIAL_VRUP_MPS": 2500.0,
@@ -9,6 +9,7 @@
  "LAMBDA_SLIP": 15.0,
  "LAMBDA_RUP": 30.0,
  "LAMBDA_MOMENT": 10.0,
+ "MOMENT_TARGET": 1.44e+20,
  "SLIP_BOUNDS": [
   0.0,
   4.0
@@ -41,6 +42,8 @@
  ],
  "RISE_TIME_MODE": "slip_scaled",
  "RISE_SCALE_S": 2.0,
+ "RISE_MIN_S": 0.5,
+ "RISE_MAX_S": 4.0,
  "AMP_MISFIT_WEIGHT": 2.0,
  "AMP_MISFIT_BANDS_HZ": [
   0.05,

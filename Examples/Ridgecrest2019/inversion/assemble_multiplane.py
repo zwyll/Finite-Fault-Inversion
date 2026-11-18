@@ -149,7 +149,7 @@ json.dump(dict(description="smoothing graph for the multi-plane inversion: pairs
 print(f"graph: {len(pairs)} pairs, {int(missing.sum())} zero-padding terms, {len(triplets)} second-order triplets")
 
 # ---- fault_model.txt ----------------------------------------------------------------------------------------------------
-hdr = [f"# Ridgecrest 2019 multi-plane patch table for sa_inversion_ridgecrest2019.py: planes {', '.join(planes)} (kernel column order)",
+hdr = [f"# Ridgecrest 2019 multi-plane patch table for sa_inversion_heatbath_GPU_MPI_v2.py: planes {', '.join(planes)} (kernel column order)",
        f"# {n_p} patches of 2.5 x 2.5 km; inside each plane index = offset + (iy-1)*nx + ix; plane offsets (0-based): " + ", ".join(f"{t['name']} {t['patch_offset_0based']} ({t['nx']}x{t['ny']})" for t in plane_tab),
        f"# source: hercules_gf/build/subfaults.csv (make_reciprocity_cases.py --planes planes_ridgecrest.json), kernels assemble_gf.py --plane + assemble_multiplane.py",
        f"# strike_deg: {plane_tab[0]['strike_deg']:.1f}   (first plane only; per-patch strike/dip in columns 13-14)",

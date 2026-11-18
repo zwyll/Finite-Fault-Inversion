@@ -22,7 +22,8 @@ import numpy as np
 from scipy.signal import butter, sosfiltfilt
 
 sys.path.insert(0, os.getcwd())
-import sa_inversion_hualien2024 as sa          # noqa: E402  (run dir provides run_config.json, kernels, data)
+sys.path.insert(1, os.environ.get("FFI_ENGINE_DIR") or os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..")))
+import sa_inversion_heatbath_GPU_MPI_v2 as sa          # noqa: E402  (the run directory provides run_config.json, kernels, data)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)

@@ -1,8 +1,10 @@
 # Generic workflow: low-frequency finite-fault inversion → broadband (high-frequency) source models
 
-> Copied from the Hualien2024 workspace into `Finite-Fault-Inversion/workflow/` (2026-11-09). Script paths below are the
-> workspace paths (`hercules_gf/`, `inversion/`, `inversion/broadband/`, …); in this repository they are `workflow/hercules_gf/`,
-> `workflow/inversion/`, `workflow/broadband/`, `workflow/aftershocks/`, `workflow/backprojection/`. See `workflow/README.md`.
+> Written at the end of the 2024 Hualien study. Script paths below are those of that workspace (`hercules_gf/`,
+> `inversion/`, `inversion/broadband/`, …); in this repository they are `Examples/Hualien2024/hercules_gf/`,
+> `Examples/Hualien2024/inversion/`, `Examples/Hualien2024/broadband/`, `Examples/Hualien2024/aftershocks/`,
+> `Examples/Hualien2024/backprojection/`. See `Examples/Hualien2024/README.md`. The inversion itself is run with the
+> engine at the root of the repository and a `run_config.json`; no event-specific copy of the engine is needed.
 
 This document distils the Hualien 2024 (Mw 7.4) work into a procedure that does not depend on the region or the event.
 Every step names the generic rule first and the Hualien value only as an example. Script names refer to this repository
@@ -75,7 +77,7 @@ is separated from path/site effects with aftershock point-source runs and a data
 * Alignment check: cross-correlate the reference-model forward prediction with the data in the LF band (`forward_check.py`).
   A common shift means an origin-time/clock problem, not a source property.
 
-### A5. Inversion (`make_hualien_inversion.py` → derived script; engine upstream)
+### A5. Inversion (engine `sa_inversion_heatbath_GPU_MPI_v2.py` with a `run_config.json`)
 Parameters per patch: slip, rake, rupture time (via rupture velocity), rise T1, fall T2. Simulated annealing (heat bath),
 Laplacian smoothing of slip and rupture velocity, moment constraint with `mu_area`, per-station RMS normalisation.
 Settings that mattered, in order of importance:
@@ -246,7 +248,7 @@ exact hypocentres (one mesh import each). Compare with the same metrics. What it
 |---|---|---|
 | A1/A3 | `hercules_gf/make_reciprocity_cases.py`, `select_stations.py`, `model_build/build_model.py`, `runtime/submit_gf_batch.sh`, `assemble_gf.py` | kernel library |
 | A4 | `inversion/process_tsmip.py`, `forward_check.py` | data, alignment |
-| A5 | `inversion/make_hualien_inversion.py` → `sa_inversion_hualien2024.py`, `gnss/`, `smoke_test.py`, `plot_model.py` | inversion |
+| A5 | `sa_inversion_heatbath_GPU_MPI_v2.py` (repository root) with `inputs/run_config_d_smear7.json`, `gnss/`, `smoke_test.py`, `plot_model.py` | inversion |
 | B | `inversion/broadband/gen_rupture.py`, `check_lf_consistency.py`, `plot_generator.py`, `plot_stressdrop_rule.py` | fine source |
 | C | `cases_<f>hz/`, `submit_bb2.sh`/`submit_bb4*.sh` (Horizon), `eval_bb2.sh`, `compare_bb.py`, `pga_compare.py`, `time_resolved_fit.py`, `check_late_motion.py`, `spectral_ratio.py`, `summarize_bb2.py` | runs and metrics |
 | D1 | `inversion/aftershocks/mseed_to_tspair.py`, `make_point_source.py`, `recip_point_source.py`, `compare_aftershock.py`, `eval_as2.sh`, `site_terms.py`, `summarize_as2.py` | path/site reference |

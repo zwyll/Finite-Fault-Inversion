@@ -1,4 +1,4 @@
-# Hualien 2024 receiver plane 'usgs' for sa_inversion_hualien2024.py (USGS us7000m9g4 finite-fault plane (basic_inversion.param))
+# Hualien 2024 receiver plane 'usgs' for sa_inversion_heatbath_GPU_MPI_v2.py (USGS us7000m9g4 finite-fault plane (basic_inversion.param))
 # 225 patches = 15 along strike x 15 down dip, 7.0 km x 7.0 km, order: index = (iy-1)*15 + (ix-1) + 1
 # source: hercules_gf/build_v2 (make_reciprocity_cases.py --planes planes_v2.json), subfaults.csv
 # strike_deg: 26.0

@@ -1,5 +1,5 @@
 """
-Build the static-GNSS inputs for sa_inversion_hualien2024.py from the NGL offset table:
+Build the static-GNSS inputs for sa_inversion_heatbath_GPU_MPI_v2.py from the NGL offset table:
   static_gnss_offsets.txt          name lon lat dE dN dU sE sN sU   (m)
   static_gnss_green_functions.npy  (3*n_sta, 450) Okada half-space, 1 m slip, scaled by --scale
 Uncertainties: sigma_used = sqrt( max(k*sigma_NGL, floor)^2 + u_M6.4^2 ), where u_M6.4 is the predicted
@@ -54,7 +54,7 @@ sig = np.sqrt(np.maximum(a.sigma_factor * s, floor) ** 2 + u_as ** 2)
 
 out_txt = os.path.join(a.out_dir, "static_gnss_offsets.txt")
 with open(out_txt, "w") as f:
-    f.write("# Static GNSS offsets for sa_inversion_hualien2024.py: name lon lat dE dN dU sE sN sU (m)\n")
+    f.write("# Static GNSS offsets for sa_inversion_heatbath_GPU_MPI_v2.py: name lon lat dE dN dU sE sN sU (m)\n")
     f.write(f"# Source observed/gnss/ngl_us7000m9g4_offsets.txt (NGL preliminary, 5-min rapid). Selection: <= {a.max_dist_km:.0f} km from fault.\n")
     f.write(f"# sigma = sqrt(max({a.sigma_factor:g} * sigma_NGL, {a.floor_h*1000:.0f} mm H / {a.floor_v*1000:.0f} mm V)^2 + u_M6.5_aftershock^2)"
             f"{' (aftershock term off)' if a.no_aftershock else ''}\n")

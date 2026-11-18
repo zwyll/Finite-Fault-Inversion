@@ -1,0 +1,201 @@
+{
+  "matrix": "green_functions_matrix_1hz.npy",
+  "shape": [
+    1392000,
+    408
+  ],
+  "row_order": "((station_index * n_components + component_index) * n_points + time_index)",
+  "column_order": "planes in order (ellf_nw,ellf_se,sllf), inside a plane (iy-1)*nx + (ix-1); 2*patch + mechanism (0 = strike-slip rake 0, 1 = dip-slip rake 90); unit slip ramp",
+  "kernel": "dt * d/dt of the displacement response to a 1 m slip ramp over one output interval; multiply (FFT-convolve, no dt) with slip rate [m/s] sampled at dt to get velocity [m/s]",
+  "n_stations": 58,
+  "n_components": 3,
+  "n_points": 8000,
+  "dt_s": 0.015,
+  "n_subfaults": 204,
+  "n_usable_subfaults": 204,
+  "station_order": [
+    "CI.CLC",
+    "NP.5419",
+    "CI.TOW2",
+    "CI.SRT",
+    "CI.Q0072",
+    "CI.WRC2",
+    "CI.WVP2",
+    "CI.WNM",
+    "CI.JRC2",
+    "CI.SLA",
+    "CI.WBM",
+    "CI.WCS2",
+    "CI.LRL",
+    "CI.MPM",
+    "CI.CCC",
+    "CI.WRV2",
+    "CI.WMF",
+    "CI.WBS",
+    "CI.DAW",
+    "CI.WOR",
+    "CI.DTP",
+    "CE.43158",
+    "CI.WHF",
+    "CI.CCA",
+    "CI.ISA",
+    "CI.Q0068",
+    "CI.APL",
+    "CE.33083",
+    "CI.CWC",
+    "CI.WAS2",
+    "CI.GSC",
+    "CI.HAR",
+    "CI.CGO",
+    "CI.TEH",
+    "CI.LMR2",
+    "CE.34093",
+    "CE.32207",
+    "CI.HYS",
+    "CE.44015",
+    "CI.FUR",
+    "CI.EDW2",
+    "CI.LDR",
+    "CI.Q0056",
+    "CI.RRX",
+    "CI.TEJ",
+    "CE.23957",
+    "CI.AVM",
+    "CE.22074",
+    "CI.SHO",
+    "CI.FDR",
+    "CE.32076",
+    "CI.SBB2",
+    "CE.34482",
+    "CI.MAG",
+    "CI.WLS2",
+    "CI.ADO",
+    "CI.VTV",
+    "CE.23119"
+  ],
+  "component_order": [
+    "E",
+    "N",
+    "Z"
+  ],
+  "component_frame": "true geographic (solver grid axes rotated by each station's UTM convergence); Z/U = up, D = down",
+  "plane": "all",
+  "subfault_grid": {
+    "note": "multi-plane: see planes[].patch_offset_0based / nx / ny; neighbours.json holds the smoothing graph",
+    "nx_along_strike": null,
+    "ny_down_dip": null
+  },
+  "zero_columns_subfaults_1based": [],
+  "mu_area": "mu_area.npy (N m per m of slip; rho*Vs^2 at the receiver element x patch area 6.250e+06 m^2)",
+  "force_amplitude_n": 1000000000000.0,
+  "effective_strike_source": "receivers.csv strike_eff_deg (geographic strike + convergence)",
+  "generated_utc": "2026-11-10T15:24:47Z",
+  "dtype": "float64",
+  "planes": [
+    {
+      "name": "ellf_nw",
+      "plane_id": 0,
+      "nx": 9,
+      "ny": 6,
+      "dx_km": 2.5,
+      "dy_km": 2.5,
+      "strike_deg": 136.0,
+      "dip_deg": 84.0,
+      "rake_prior_deg": 180.0,
+      "patch_offset_0based": 0,
+      "n_patches": 54,
+      "hypocenter": {
+        "cell_ix_1based": 10,
+        "cell_iy_1based": 4,
+        "lat": 35.7690349322291,
+        "lon": -117.59988373806598,
+        "depth_km": 8.702066584472393,
+        "anchor_source": {
+          "lat": 35.7695,
+          "lon": -117.5993,
+          "depth_km": 8.0,
+          "source": "ci38457511 (SCSN), M7.1 2019-07-06 03:19:53.04"
+        },
+        "note": "cell centre nearest the anchor hypocentre after the top-edge slide"
+      },
+      "description": "Eastern Little Lake fault NW of the M7.1 hypocentre: CFM strike 134-139, dips 84 SW (dip dir 223-228); 9 x 6 cells of 2.5 km = 22.5 km along strike (1.25-23.75 km NW of the hypocentre) x 15 km down dip (to 14.9 km depth)"
+    },
+    {
+      "name": "ellf_se",
+      "plane_id": 1,
+      "nx": 15,
+      "ny": 6,
+      "dx_km": 2.5,
+      "dy_km": 2.5,
+      "strike_deg": 316.0,
+      "dip_deg": 80.0,
+      "rake_prior_deg": 180.0,
+      "patch_offset_0based": 54,
+      "n_patches": 90,
+      "hypocenter": {
+        "cell_ix_1based": 15,
+        "cell_iy_1based": 4,
+        "lat": 35.770185750555534,
+        "lon": -117.59843924919626,
+        "depth_km": 8.61706783885682,
+        "anchor_source": {
+          "lat": 35.7695,
+          "lon": -117.5993,
+          "depth_km": 8.0,
+          "source": "ci38457511 (SCSN), M7.1 2019-07-06 03:19:53.04"
+        },
+        "note": "cell centre nearest the anchor hypocentre after the top-edge slide"
+      },
+      "description": "Eastern Little Lake fault from the M7.1 hypocentre to the SE end: CFM strike 303-329 (mean 316), dips 78-84 NE (dip dir 40-59); 15 x 6 cells of 2.5 km = 37.5 km (1.25 km NW to 36.25 km SE of the hypocentre) x 15 km down dip; the M6.4 hypocentre lies on it ~9 km SE"
+    },
+    {
+      "name": "sllf",
+      "plane_id": 2,
+      "nx": 10,
+      "ny": 6,
+      "dx_km": 2.5,
+      "dy_km": 2.5,
+      "strike_deg": 221.0,
+      "dip_deg": 85.0,
+      "rake_prior_deg": 0.0,
+      "patch_offset_0based": 144,
+      "n_patches": 60,
+      "hypocenter": {
+        "cell_ix_1based": 2,
+        "cell_iy_1based": 5,
+        "lat": 35.70566380940029,
+        "lon": -117.50431846712284,
+        "depth_km": 11.207190353532138,
+        "anchor_source": {
+          "lat": 35.7053,
+          "lon": -117.5038,
+          "depth_km": 10.5,
+          "source": "ci38443183 (SCSN), M6.4 2019-07-04 17:33:49.0"
+        },
+        "note": "cell centre nearest the anchor hypocentre after the top-edge slide"
+      },
+      "description": "Southern Little Lake fault (M6.4): CFM strike 215-224 (mean 221), dips 84-87 NW (dip dir 309-313); 10 x 6 cells of 2.5 km = 25 km (3.75 km NE to 21.25 km SW of the M6.4 hypocentre) x 15 km down dip; left-lateral"
+    }
+  ],
+  "distance_files": {
+    "m71": "subfault_distances_m71.txt",
+    "m64": "subfault_distances_m64.txt"
+  },
+  "fault_model": "fault_model.txt (14 header lines; columns index lon lat depth_km ix iy slip rake t_rup t_rise t_fall plane_id strike dip)",
+  "neighbours": "neighbours.json",
+  "hypocentres": {
+    "m71": {
+      "lat": 35.7695,
+      "lon": -117.5993,
+      "depth_km": 8.0,
+      "source": "ci38457511 (SCSN), M7.1 2019-07-06 03:19:53.04"
+    },
+    "m64": {
+      "lat": 35.7053,
+      "lon": -117.5038,
+      "depth_km": 10.5,
+      "source": "ci38443183 (SCSN), M6.4 2019-07-04 17:33:49.0"
+    }
+  },
+  "source_planes_generated_utc": "2026-11-10T12:44:38Z"
+}

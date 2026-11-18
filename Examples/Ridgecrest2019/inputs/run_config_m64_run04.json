@@ -1,37 +1,40 @@
 {
- "_comment": "m71_run02 (Horizon, 11-10 afternoon CST): identical to m71_run01 (0.05-0.25 Hz, three planes free) except that CI.Q0072 (clock offset about +2.5 s in both events) and CI.Q0056 (poor record, cc < 0.6, inconsistent lags) are excluded: 46 stations; seed 1",
+ "_comment": "Reference inversion of the 2019 Ridgecrest Mw 6.4 (plane 0, the north-west plane, held at zero slip): 0.05-0.25 Hz, zero start, 46 stations, static GNSS offsets",
  "INITIAL_MODEL": "zero",
- "INITIAL_RISE_S": 1.5,
+ "INITIAL_RISE_S": 1.0,
  "INITIAL_VRUP_MPS": 2500.0,
  "SMOOTH_BASELINE_MODE": "fixed",
- "SLIP_SMOOTH_REF": 0.25,
+ "SLIP_SMOOTH_REF": 0.1,
  "RUP_SMOOTH_REF": 62500.0,
  "LAMBDA_SLIP": 15.0,
  "LAMBDA_RUP": 30.0,
  "LAMBDA_MOMENT": 10.0,
- "MOMENT_TARGET": 5e+19,
+ "MOMENT_TARGET": 6.35e+18,
  "SLIP_BOUNDS": [
   0.0,
-  8.0
+  3.0
  ],
  "RAKE_PER_PATCH": true,
  "RAKE_HALF_WIDTH_DEG": 45.0,
+ "PLANES_FIXED_ZERO": [
+  0
+ ],
  "T1_BOUNDS": [
-  0.25,
-  1.5
+  0.15,
+  1.0
  ],
  "T2_BOUNDS": [
-  0.25,
-  1.5
+  0.15,
+  1.0
  ],
  "V_RUP_MIN": 1.5,
  "V_RUP_MAX": 3.5,
  "HIGHPASS_CUTOFF_HZ": 0.05,
  "LOWPASS_CUTOFF_HZ": 0.25,
- "SUBFAULT_DISTANCES_FILE": "subfault_distances_m71.txt",
- "CHECKPOINT_BASENAME": "m71_run02_model",
+ "SUBFAULT_DISTANCES_FILE": "subfault_distances_m64.txt",
+ "CHECKPOINT_BASENAME": "m64_run04_model",
  "USE_STATIC_GNSS": true,
- "STATIC_GNSS_WEIGHT": 150.0,
+ "STATIC_GNSS_WEIGHT": 100.0,
  "STATIC_GNSS_USE_VERTICAL": true,
  "STATIC_GNSS_MIN_SIGMA": 0.005,
  "RNG_SEED": 1,
@@ -40,9 +43,9 @@
   "t2"
  ],
  "RISE_TIME_MODE": "slip_scaled",
- "RISE_SCALE_S": 1.5,
- "RISE_MIN_S": 0.5,
- "RISE_MAX_S": 3.0,
+ "RISE_SCALE_S": 1.0,
+ "RISE_MIN_S": 0.3,
+ "RISE_MAX_S": 2.0,
  "AMP_MISFIT_WEIGHT": 2.0,
  "AMP_MISFIT_BANDS_HZ": [
   0.05,

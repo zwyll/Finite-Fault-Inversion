@@ -1,10 +1,12 @@
 #!/usr/bin/env python
-"""Short end-to-end run of sa_inversion_hualien2024.main() with tiny annealing settings (GPU path),
+"""Short end-to-end run of sa_inversion_heatbath_GPU_MPI_v2.main() with tiny annealing settings (GPU path),
 to verify loading, station selection, band-pass, FFT precompute, proposals, misfit, checkpoints.
 Usage: ~/venvs/ffi/bin/python smoke_test.py [outer=2] [inner=300]"""
 import os, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__)); os.chdir(HERE); sys.path.insert(0, HERE)
-import sa_inversion_hualien2024 as sa
+sys.path.insert(1, os.environ.get("FFI_ENGINE_DIR") or os.path.abspath(os.path.join(HERE, "..", "..", "..")))  # the engine: next to this script,
+# in $FFI_ENGINE_DIR, or at the root of the repository when the script runs in place
+import sa_inversion_heatbath_GPU_MPI_v2 as sa
 sa.MAX_OUTER = int(sys.argv[1]) if len(sys.argv) > 1 else 2
 sa.INNER_PER_TEMP = int(sys.argv[2]) if len(sys.argv) > 2 else 300
 sa.WARMUP_MOVES = 200
