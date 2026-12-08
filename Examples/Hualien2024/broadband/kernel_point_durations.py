@@ -2,9 +2,9 @@
 """Path duration vs source position in the 3-D model: impulsive (1 s Liu) point sources at selected coarse patches,
 synthesised with the 1 Hz reciprocity kernels, 0.5-1 Hz station envelopes -> median 5-95 % duration, t5/t95 and the
 late/peak envelope ratio. Compared with the observed 18:26 aftershock (shallow, south) as reference."""
-import sys, json, numpy as np
+import os, sys, json, numpy as np
 from scipy.signal import butter, sosfiltfilt, hilbert, fftconvolve
-root = "/home/zwyll/Research/Fault-Inversion/Hualien2024/inversion"
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # the inversion workspace; this script is in <workspace>/broadband
 sys.path.insert(0, root + "/broadband"); from gen_rupture import liu_stf
 m = json.load(open(f"{root}/runs_v2/run16_smear/d_smear7/kernel_manifest.json")); ns, nc, nt, dt = m["n_stations"], m["n_components"], m["n_points"], m["dt_s"]
 G = np.load(f"{root}/kernels_v2/usgs/green_functions_matrix_1hz.npy", mmap_mode="r")

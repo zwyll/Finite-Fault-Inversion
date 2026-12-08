@@ -2,9 +2,9 @@
 """Which part of the fault produces the late energy? Synthesise the 74-station velocity of a fine rupture with the 1 Hz
 reciprocity kernels (exact 3-D model, <= 1 Hz), separately for groups of coarse patches, and compare the median
 0.5-1 Hz envelopes and 5-95 % durations of the groups with the observed. Usage: python kernel_group_envelopes.py <rupture_dir> <tag>"""
-import sys, json, numpy as np
+import os, sys, json, numpy as np
 from scipy.signal import butter, sosfiltfilt, hilbert, fftconvolve
-root = "/home/zwyll/Research/Fault-Inversion/Hualien2024/inversion"
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # the inversion workspace; this script is in <workspace>/broadband
 sys.path.insert(0, root + "/broadband"); from gen_rupture import liu_stf
 rdir, tag = sys.argv[1], sys.argv[2]
 m = json.load(open(f"{root}/runs_v2/run16_smear/d_smear7/kernel_manifest.json")); ns, nc, nt, dt = m["n_stations"], m["n_components"], m["n_points"], m["dt_s"]

@@ -3,7 +3,7 @@
 # If shared_4hz/mesh.e is missing, the job generates the 4 Hz mesh and solves in one unified launch
 # (CPU meshing ranks 144/node + GPU ranks 4/node, parameters_meshgen.in, writes shared_4hz/mesh.e);
 # otherwise it imports the mesh and solves (parameters.in), as the 1 Hz submit_bb.sh does.
-#   sbatch -N 96 --export=ALL,CASE=bb4_r16_rs05_dx025_s2 submit_bb4_noresv.sh   (user 12:30 pm CST 11-08: "rerun with whatever nodes are needed without using the reservation, ppw 10")
+#   sbatch -N 96 --export=ALL,CASE=bb4_r16_rs05_dx025_s2 submit_bb4_noresv.sh   (as many nodes as the mesh needs, no reservation, 10 ppw)
 #   MESHDIR=<dir under broadband/> selects another 4 Hz mesh (default shared_4hz), e.g. shared_4hz_ppw8 for the 8 ppw variant.
 # Derived from submit_bb2.sh (2 Hz). 4 Hz: 36 reservation nodes; MESHDIR=shared_4hz_ppw8 for the 8 ppw variant.
 #SBATCH -J Hualien24_bb4nr

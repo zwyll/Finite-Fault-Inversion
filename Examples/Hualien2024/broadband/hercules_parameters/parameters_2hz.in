@@ -3,7 +3,7 @@
 #   simulation_wave_max_freq_hz 1.0 -> 2.0, simulation_delta_time_sec 0.003 -> 0.0015,
 #   output_stations_print_rate 5 -> 10 (station dt stays 0.015 s), maximum_octant_level 13 -> 14,
 #   cpml_layers kept at 10 (boundary element halves to 234 m, so the PML zone is 2.3 km instead of 4.7 km;
-#   user chose to test this first), mesh_etree_output_file -> ../../shared_2hz/mesh.e (new mesh),
+#   tested first), mesh_etree_output_file -> ../../shared_2hz/mesh.e (new mesh),
 #   simulation_output_rate 8 -> 16 (4D output is off; kept consistent). Everything else identical.
 # ----------------------------------------------------------------------------
 #

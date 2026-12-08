@@ -4,12 +4,12 @@ Single-point SRFH source for a Hercules forward run of an aftershock: coords/str
 in the gen_rupture.py format. slip = M0 / (mu * area) with mu = rho * Vs^2 interpolated from the 3-D material grid at the
 CWA hypocentre (Hercules computes the moment with the element's own mu, so the realised M0 may differ by the local material
 contrast; it is printed). Triangle moment-rate (rise, fall) as in recip_point_source.py.
-  python make_point_source.py --event 20240422182652 --out src_20240422182652 [--mat <dir with index/x/y/z/vs/rho .in>]
+  python make_point_source.py --event 20240422182652 --out src_20240422182652 --mat <dir with index/x/y/z/vs/rho .in>
 """
 import argparse, csv, os, numpy as np
 ap = argparse.ArgumentParser()
 ap.add_argument("--event", required=True); ap.add_argument("--out", required=True)
-ap.add_argument("--mat", default="/tmp/claude-1000/-home-zwyll-Research/05897414-fba7-4248-ac15-0c18b0a8051e/scratchpad/mat")
+ap.add_argument("--mat", required=True, help="directory with the material files index.in, x.in, y.in, z.in, vs.in, rho.in")
 ap.add_argument("--area", type=float, default=1.0e6); ap.add_argument("--dt", type=float, default=0.01)
 a = ap.parse_args()
 HERE = os.path.dirname(os.path.abspath(__file__))

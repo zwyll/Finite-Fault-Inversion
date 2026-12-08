@@ -2,9 +2,9 @@
 """S travel-time table from the reciprocity kernels (exact 3-D model, 1 Hz): for every patch (225) and station (84),
 the envelope of the 3-component velocity response (strike-slip and dip-slip mechanisms summed in power) is picked for
 (a) the time of its peak and (b) the onset (first exceedance of 20 % of the peak). Output kernel_traveltimes.npz."""
-import json, numpy as np, sys
+import json, os, numpy as np, sys
 from scipy.signal import hilbert
-root = "/home/zwyll/Research/Fault-Inversion/Hualien2024/inversion"
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # the inversion workspace; this script is in <workspace>/backprojection
 m = json.load(open(f"{root}/runs_v2/run16_smear/d_smear7/kernel_manifest.json"))
 ns, nc, nt, dt, npf = m["n_stations"], m["n_components"], m["n_points"], m["dt_s"], m["n_subfaults"]
 G = np.load(f"{root}/kernels_v2/usgs/green_functions_matrix_1hz.npy", mmap_mode="r")
